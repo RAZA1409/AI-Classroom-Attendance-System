@@ -18,6 +18,7 @@ students/**/*.webp
 *.pickle
 face_embeddings.pkl
 face_embeddings.pkl.tmp
+*.pkl.bak.*
 students/*.pkl
 students/**/*.pkl
 

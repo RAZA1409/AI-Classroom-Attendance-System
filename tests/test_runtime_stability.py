@@ -14,6 +14,7 @@ using isolated temporary directories so real attendance/biometric files are unto
 """
 
 import csv
+import fnmatch
 import io
 import logging
 import os
@@ -673,6 +674,90 @@ class TestCameraFailureTolerance(_RuntimeTestBase):
         with patch.dict(os.environ, {"MAX_CAMERA_READ_FAILURES": "8"}):
             cfg_override = SystemConfig()
             self.assertEqual(cfg_override.MAX_CAMERA_READ_FAILURES, 8)
+
+
+class TestStartupSessionAndGitSafeguards(_RuntimeTestBase):
+    """Targeted validation for startup session recovery visibility and .gitignore backup rules."""
+
+    def test_startup_reports_new_resumed_and_explicit_session_status(self):
+        """
+        Verify main() logs and prints clear NEW vs RESUMING recovered session status
+        for fresh runs, recovered sessions within window, and explicit SESSION_ID overrides.
+        """
+        sim_clock = [1700000000.0]
+
+        # 1. Fresh start (no marker, empty SESSION_ID) -> NEW session
+        with ExitStack() as stack:
+            self._enter_runtime_patches(stack, session_id="")
+            stack.enter_context(patch("time.time", side_effect=lambda: sim_clock[0]))
+            out_buf = io.StringIO()
+            with self.assertLogs(attendance_yolo.logger, level="INFO") as log_ctx:
+                with redirect_stdout(out_buf):
+                    result = attendance_yolo.main()
+
+        self.assertTrue(result)
+        stdout_new = out_buf.getvalue()
+        self.assertIn("Session Status: Starting NEW session", stdout_new)
+        self.assertTrue(any("Starting NEW session" in m for m in log_ctx.output))
+
+        # Extract generated session ID line from stdout
+        sid_lines = [line for line in stdout_new.splitlines() if line.startswith("Session ID: ")]
+        self.assertEqual(len(sid_lines), 1)
+        generated_sid = sid_lines[0].split("Session ID: ", 1)[1].strip()
+        self.assertTrue(generated_sid.startswith("session_"))
+
+        # 2. Restart within recovery window (10 minutes later, empty SESSION_ID) -> RESUMING recovered session
+        sim_clock[0] += 600.0
+        with ExitStack() as stack:
+            self._enter_runtime_patches(stack, session_id="")
+            stack.enter_context(patch("time.time", side_effect=lambda: sim_clock[0]))
+            out_buf = io.StringIO()
+            with self.assertLogs(attendance_yolo.logger, level="INFO") as log_ctx:
+                with redirect_stdout(out_buf):
+                    result = attendance_yolo.main()
+
+        self.assertTrue(result)
+        stdout_resumed = out_buf.getvalue()
+        self.assertIn("Session Status: RESUMING recovered session", stdout_resumed)
+        self.assertIn(f"Session ID: {generated_sid}", stdout_resumed)
+        self.assertTrue(any("RESUMING recovered session" in m and generated_sid in m for m in log_ctx.output))
+
+        # 3. Explicit ATTENDANCE_SESSION_ID while marker exists -> NEW explicit session
+        sim_clock[0] += 60.0
+        with ExitStack() as stack:
+            self._enter_runtime_patches(stack, session_id="explicit_class_101")
+            stack.enter_context(patch("time.time", side_effect=lambda: sim_clock[0]))
+            out_buf = io.StringIO()
+            with self.assertLogs(attendance_yolo.logger, level="INFO") as log_ctx:
+                with redirect_stdout(out_buf):
+                    result = attendance_yolo.main()
+
+        self.assertTrue(result)
+        stdout_explicit = out_buf.getvalue()
+        self.assertIn("Session Status: Starting NEW session", stdout_explicit)
+        self.assertIn("Session ID: explicit_class_101", stdout_explicit)
+        self.assertTrue(any("Starting NEW session" in m and "explicit_class_101" in m for m in log_ctx.output))
+
+    def test_gitignore_protects_timestamped_biometric_backups(self):
+        """
+        Verify .gitignore includes the narrow *.pkl.bak.* pattern covering timestamped biometric
+        database backups without broadly matching unrelated project files.
+        """
+        gitignore_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".gitignore"))
+        with open(gitignore_path, "r", encoding="utf-8") as f:
+            lines = [line.strip() for line in f if line.strip() and not line.strip().startswith("#")]
+
+        backup_pattern = "*.pkl.bak.*"
+        self.assertIn(backup_pattern, lines)
+        self.assertTrue(fnmatch.fnmatch("face_embeddings.pkl.bak.20261126_223346", backup_pattern))
+        self.assertTrue(fnmatch.fnmatch("face_embeddings.pkl.bak.20261126_223346_1", backup_pattern))
+        self.assertTrue(fnmatch.fnmatch("custom_db.pkl.bak.20261126_223346", backup_pattern))
+
+        for non_backup in ("attendance_yolo.py", "config.py", "requirements.txt", "README.md", "sample_data.csv", "attendance.csv"):
+            self.assertFalse(
+                fnmatch.fnmatch(non_backup, backup_pattern),
+                f"Backup pattern '{backup_pattern}' unexpectedly matches '{non_backup}'",
+            )
 
 
 if __name__ == "__main__":

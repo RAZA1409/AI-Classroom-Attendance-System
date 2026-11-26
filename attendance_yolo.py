@@ -240,8 +240,14 @@ def main() -> bool:
             print(f"❌ Camera (index {config.CAMERA_INDEX}) not accessible.")
             return False
 
-        logger.info("AI Classroom Attendance System Started (Session ID: %s)", attendance_mgr.session_id)
+        session_status = "RESUMING recovered session" if attendance_mgr.was_resumed else "Starting NEW session"
+        logger.info(
+            "AI Classroom Attendance System Started (%s | Session ID: %s)",
+            session_status,
+            attendance_mgr.session_id,
+        )
         print("🚀 AI Classroom Attendance System Started")
+        print(f"Session Status: {session_status}")
         print(f"Session ID: {attendance_mgr.session_id}")
         print("Press 'q' to quit")
 
