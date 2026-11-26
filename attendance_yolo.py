@@ -6,6 +6,7 @@ EMA display smoothing, and AttendanceManager session management.
 """
 
 import os
+import sys
 import time
 from collections import defaultdict
 from typing import Tuple, Optional, List, Dict
@@ -146,7 +147,8 @@ def assign_or_update_track(
         return person_id, next_person_id, False
 
 
-def main():
+def main() -> bool:
+    """Run the live camera attendance tracking loop with guaranteed resource cleanup."""
     # ==============================
     # 1. Preflight Validation (Task B6)
     # ==============================
@@ -187,175 +189,196 @@ def main():
     )
 
     # ==============================
-    # 4. Open Webcam
+    # 4. Open Webcam & Protected Loop
     # ==============================
-    cap = cv2.VideoCapture(config.CAMERA_INDEX)
-    if not cap.isOpened():
-        logger.error("Camera index %d not accessible. Please check camera connection.", config.CAMERA_INDEX)
-        print(f"❌ Camera (index {config.CAMERA_INDEX}) not accessible.")
-        exit(1)
+    cap = None
+    try:
+        cap = cv2.VideoCapture(config.CAMERA_INDEX)
+        if not cap.isOpened():
+            logger.error("Camera index %d not accessible. Please check camera connection.", config.CAMERA_INDEX)
+            print(f"❌ Camera (index {config.CAMERA_INDEX}) not accessible.")
+            return False
 
-    logger.info("AI Classroom Attendance System Started (Session ID: %s)", attendance_mgr.session_id)
-    print("🚀 AI Classroom Attendance System Started")
-    print(f"Session ID: {attendance_mgr.session_id}")
-    print("Press 'q' to quit")
+        logger.info("AI Classroom Attendance System Started (Session ID: %s)", attendance_mgr.session_id)
+        print("🚀 AI Classroom Attendance System Started")
+        print(f"Session ID: {attendance_mgr.session_id}")
+        print("Press 'q' to quit")
 
-    prev_time = 0
-
-    # ==============================
-    # 5. Main Camera Loop
-    # ==============================
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            logger.warning("Camera stream terminated or frame could not be grabbed.")
-            break
-
-        # Resize frame for optimal FPS
-        frame = cv2.resize(frame, (config.FRAME_WIDTH, config.FRAME_HEIGHT))
-        frame_h, frame_w = frame.shape[:2]
-
-        curr_time = time.time()
-        fps = int(1.0 / (curr_time - prev_time)) if prev_time != 0 else 0
-        prev_time = curr_time
-
-        # Track people using YOLOv8
-        results = model.track(
-            frame,
-            classes=[0],
-            conf=config.YOLO_CONF,
-            persist=True,
-            tracker=config.YOLO_TRACKER,
-            verbose=False,
-        )
-
-        annotated = frame.copy()
-        current_time = time.time()
+        prev_time = 0
 
         # ==============================
-        # Stale Track Cleanup & Tracker-ID Memory Purge (Task B7)
-        # MUST run BEFORE processing current frame detections so recycled IDs start fresh!
+        # 5. Main Camera Loop
         # ==============================
-        cleanup_stale_tracks(
-            track_meta=track_meta,
-            id_map=id_map,
-            person_names=person_names,
-            name_history=name_history,
-            smoothed_boxes=smoothed_boxes,
-            current_time=current_time,
-            timeout=config.TRACK_TIMEOUT,
-        )
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                logger.warning("Camera stream terminated or frame could not be grabbed.")
+                break
 
-        for r in results:
-            if r.boxes is None:
-                continue
+            # Resize frame for optimal FPS
+            frame = cv2.resize(frame, (config.FRAME_WIDTH, config.FRAME_HEIGHT))
+            frame_h, frame_w = frame.shape[:2]
 
-            for box in r.boxes:
-                if box.id is None:
+            curr_time = time.time()
+            fps = int(1.0 / (curr_time - prev_time)) if prev_time != 0 else 0
+            prev_time = curr_time
+
+            # Track people using YOLOv8
+            results = model.track(
+                frame,
+                classes=[0],
+                conf=config.YOLO_CONF,
+                persist=True,
+                tracker=config.YOLO_TRACKER,
+                verbose=False,
+            )
+
+            annotated = frame.copy()
+            current_time = time.time()
+
+            # ==============================
+            # Stale Track Cleanup & Tracker-ID Memory Purge (Task B7)
+            # MUST run BEFORE processing current frame detections so recycled IDs start fresh!
+            # ==============================
+            cleanup_stale_tracks(
+                track_meta=track_meta,
+                id_map=id_map,
+                person_names=person_names,
+                name_history=name_history,
+                smoothed_boxes=smoothed_boxes,
+                current_time=current_time,
+                timeout=config.TRACK_TIMEOUT,
+            )
+
+            for r in results:
+                if r.boxes is None:
                     continue
 
-                yolo_id = int(box.id[0])
+                for box in r.boxes:
+                    if box.id is None:
+                        continue
 
-                # Assign or update stable person_id using production helper
-                person_id, next_person_id, is_new_track = assign_or_update_track(
-                    yolo_id=yolo_id,
-                    id_map=id_map,
-                    track_meta=track_meta,
-                    current_time=current_time,
-                    next_person_id=next_person_id,
-                )
+                    yolo_id = int(box.id[0])
 
-                # ==============================
-                # Raw vs Smoothed Coordinates (Tasks B3)
-                # ==============================
-                raw_box, smoothed_box = process_box_coordinates(
-                    raw_xyxy=box.xyxy[0],
-                    frame_shape=(frame_h, frame_w),
-                    prev_smoothed=smoothed_boxes.get(person_id),
-                    alpha=config.EMA_ALPHA,
-                )
-                if raw_box is None:
-                    continue
-
-                smoothed_boxes[person_id] = smoothed_box
-                rx1, ry1, rx2, ry2 = raw_box
-                sx1, sy1, sx2, sy2 = smoothed_box
-
-                # Recognition on raw person crop (Tasks B1 & B3)
-                person_crop = frame[ry1:ry2, rx1:rx2]
-                if person_crop.size == 0:
-                    continue
-
-                frames = track_meta[person_id]["frame_count"]
-
-                # Run face recognition periodically using raw detector crop
-                if frames % config.RECOGNITION_INTERVAL == 0:
-                    predicted = recognize_face(
-                        face_or_crop=person_crop,
-                        database=face_db,
-                        detector_backend=config.FACE_DETECTOR_BACKEND,
-                        threshold=config.RECOGNITION_THRESHOLD,
+                    # Assign or update stable person_id using production helper
+                    person_id, next_person_id, is_new_track = assign_or_update_track(
+                        yolo_id=yolo_id,
+                        id_map=id_map,
+                        track_meta=track_meta,
+                        current_time=current_time,
+                        next_person_id=next_person_id,
                     )
-                    name_history[person_id].append(predicted)
 
-                    # Maintain sliding voting window
-                    if len(name_history[person_id]) > config.VOTING_WINDOW_SIZE:
-                        name_history[person_id].pop(0)
+                    # ==============================
+                    # Raw vs Smoothed Coordinates (Tasks B3)
+                    # ==============================
+                    raw_box, smoothed_box = process_box_coordinates(
+                        raw_xyxy=box.xyxy[0],
+                        frame_shape=(frame_h, frame_w),
+                        prev_smoothed=smoothed_boxes.get(person_id),
+                        alpha=config.EMA_ALPHA,
+                    )
+                    if raw_box is None:
+                        continue
 
-                    # Majority vote across recent window
-                    final_name = max(set(name_history[person_id]), key=name_history[person_id].count)
-                    person_names[person_id] = final_name
+                    smoothed_boxes[person_id] = smoothed_box
+                    rx1, ry1, rx2, ry2 = raw_box
+                    sx1, sy1, sx2, sy2 = smoothed_box
 
-                name = person_names.get(person_id, "Detecting...")
+                    # Recognition on raw person crop (Tasks B1 & B3)
+                    person_crop = frame[ry1:ry2, rx1:rx2]
+                    if person_crop.size == 0:
+                        continue
 
-                # ==============================
-                # Attendance & Presence Evaluation
-                # ==============================
-                if name not in ("Unknown", "Detecting..."):
-                    is_marked, status = attendance_mgr.update_presence(name, current_time)
-                    color = (0, 255, 0) if is_marked else (0, 255, 255)
-                elif name == "Unknown":
-                    status = "Unknown"
-                    color = (0, 0, 255)
-                else:
-                    status = "Detecting..."
-                    color = (0, 255, 255)
+                    frames = track_meta[person_id]["frame_count"]
 
-                label = f"{name} | {status}"
+                    # Run face recognition periodically using raw detector crop
+                    if frames % config.RECOGNITION_INTERVAL == 0:
+                        predicted = recognize_face(
+                            face_or_crop=person_crop,
+                            database=face_db,
+                            detector_backend=config.FACE_DETECTOR_BACKEND,
+                            threshold=config.RECOGNITION_THRESHOLD,
+                        )
+                        name_history[person_id].append(predicted)
 
-                # Draw bounding box using smoothed display coordinates
-                cv2.rectangle(annotated, (sx1, sy1), (sx2, sy2), color, 2)
-                cv2.putText(
-                    annotated,
-                    label,
-                    (sx1, max(20, sy1 - 10)),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.6,
-                    color,
-                    2,
-                )
+                        # Maintain sliding voting window
+                        if len(name_history[person_id]) > config.VOTING_WINDOW_SIZE:
+                            name_history[person_id].pop(0)
 
-        # Show FPS
-        cv2.putText(
-            annotated,
-            f"FPS: {fps}",
-            (20, 35),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.8,
-            (0, 255, 0),
-            2,
-        )
+                        # Majority vote across recent window
+                        final_name = max(set(name_history[person_id]), key=name_history[person_id].count)
+                        person_names[person_id] = final_name
 
-        cv2.imshow("AI Attendance System", annotated)
+                    name = person_names.get(person_id, "Detecting...")
 
-        if cv2.waitKey(1) & 0xFF == ord("q"):
-            break
+                    # ==============================
+                    # Attendance & Presence Evaluation
+                    # ==============================
+                    if name not in ("Unknown", "Detecting..."):
+                        is_marked, status = attendance_mgr.update_presence(name, current_time)
+                        color = (0, 255, 0) if is_marked else (0, 255, 255)
+                    elif name == "Unknown":
+                        status = "Unknown"
+                        color = (0, 0, 255)
+                    else:
+                        status = "Detecting..."
+                        color = (0, 255, 255)
 
-    cap.release()
-    cv2.destroyAllWindows()
-    logger.info("AI Attendance System stopped safely.")
-    print("🛑 System stopped")
+                    label = f"{name} | {status}"
+
+                    # Draw bounding box using smoothed display coordinates
+                    cv2.rectangle(annotated, (sx1, sy1), (sx2, sy2), color, 2)
+                    cv2.putText(
+                        annotated,
+                        label,
+                        (sx1, max(20, sy1 - 10)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.6,
+                        color,
+                        2,
+                    )
+
+            # Show FPS
+            cv2.putText(
+                annotated,
+                f"FPS: {fps}",
+                (20, 35),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (0, 255, 0),
+                2,
+            )
+
+            cv2.imshow("AI Attendance System", annotated)
+
+            if cv2.waitKey(1) & 0xFF == ord("q"):
+                break
+
+        logger.info("AI Attendance System stopped safely.")
+        print("🛑 System stopped")
+        return True
+
+    except KeyboardInterrupt:
+        logger.info("KeyboardInterrupt received. AI Attendance System stopped safely.")
+        print("\n🛑 System stopped (KeyboardInterrupt)")
+        return True
+
+    except Exception as exc:
+        logger.exception("Unhandled error in main camera loop: %s", exc)
+        raise
+
+    finally:
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception as cleanup_err:
+                logger.warning("Error releasing camera during cleanup: %s", cleanup_err)
+        try:
+            cv2.destroyAllWindows()
+        except Exception as cleanup_err:
+            logger.warning("Error closing OpenCV windows during cleanup: %s", cleanup_err)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(0 if main() else 1)
