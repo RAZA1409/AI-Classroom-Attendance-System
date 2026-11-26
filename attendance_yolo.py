@@ -147,6 +147,33 @@ def assign_or_update_track(
         return person_id, next_person_id, False
 
 
+def should_run_recognition(
+    person_name: Optional[str],
+    frame_count: int,
+    recognition_interval: int,
+    attendance_mgr: AttendanceManager,
+    name_history: Optional[List[str]] = None,
+) -> bool:
+    """
+    Determine whether facial recognition should run for a track on the current frame.
+
+    Skips redundant FaceNet512 inference once a track has a reliably established
+    identity that has already been marked present in the current attendance session.
+    Always preserves recognition for unknown, unrecognized, ambiguous, or unmarked people.
+    """
+    if recognition_interval <= 0 or frame_count <= 0 or frame_count % recognition_interval != 0:
+        return False
+
+    if not person_name or person_name in ("Unknown", "Detecting..."):
+        return True
+
+    if name_history is not None:
+        if not name_history or name_history.count(person_name) <= len(name_history) / 2:
+            return True
+
+    return not attendance_mgr.is_marked(person_name)
+
+
 def main() -> bool:
     """Run the live camera attendance tracking loop with guaranteed resource cleanup."""
     # ==============================
@@ -292,8 +319,14 @@ def main() -> bool:
 
                     frames = track_meta[person_id]["frame_count"]
 
-                    # Run face recognition periodically using raw detector crop
-                    if frames % config.RECOGNITION_INTERVAL == 0:
+                    # Run face recognition periodically unless track identity is already marked present
+                    if should_run_recognition(
+                        person_name=person_names.get(person_id),
+                        frame_count=frames,
+                        recognition_interval=config.RECOGNITION_INTERVAL,
+                        attendance_mgr=attendance_mgr,
+                        name_history=name_history.get(person_id),
+                    ):
                         predicted = recognize_face(
                             face_or_crop=person_crop,
                             database=face_db,
