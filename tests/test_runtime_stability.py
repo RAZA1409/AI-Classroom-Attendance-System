@@ -1,11 +1,13 @@
 """
-Unit Tests for Phase 4: Runtime Stability & Recognition Throttling
-==================================================================
+Unit Tests for Phase 4: Runtime Stability, Throttling & Camera Resilience
+=========================================================================
 Covers:
 - Step 4.1: Guaranteed camera resource cleanup (try...finally, KeyboardInterrupt,
-  loop exception propagation, Q/EOF normal exit, camera init failure).
+  loop exception propagation, Q normal exit, camera init failure).
 - Step 4.2: Recognition throttling for already-marked students without breaking
   tracking, duration calculations, unknown/failed recognition, or recycled IDs.
+- Step 4.3: Transient camera frame failure tolerance, counter reset on recovery,
+  malformed frame rejection, and safe termination with cleanup on persistent failure.
 
 All tests run headlessly with mocked VideoCapture, OpenCV UI, YOLO, and DeepFace,
 using isolated temporary directories so real attendance/biometric files are untouched.
@@ -13,6 +15,7 @@ using isolated temporary directories so real attendance/biometric files are unto
 
 import csv
 import io
+import logging
 import os
 import sys
 import shutil
@@ -27,6 +30,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 import attendance_yolo
 from attendance_manager import AttendanceManager
+from config import SystemConfig
 
 
 class _RuntimeTestBase(unittest.TestCase):
@@ -74,6 +78,7 @@ class _RuntimeTestBase(unittest.TestCase):
         stack.enter_context(patch.object(attendance_yolo.config, "SESSION_MARKER_PATH", self.marker_path))
         stack.enter_context(patch.object(attendance_yolo.config, "SESSION_ID", session_id))
         stack.enter_context(patch.object(attendance_yolo.config, "RECOGNITION_INTERVAL", recognition_interval))
+        stack.enter_context(patch.object(attendance_yolo.config, "MAX_CAMERA_READ_FAILURES", 5))
 
         stack.enter_context(patch("attendance_yolo.verify_model_weights", return_value=True))
         stack.enter_context(patch("attendance_yolo.YOLO", return_value=mock_yolo_instance))
@@ -166,27 +171,19 @@ class TestCameraResourceCleanup(_RuntimeTestBase):
 
     def test_camera_released_on_normal_exit(self):
         """
-        Normal exit (pressing 'q' or end of camera stream) releases camera resources
-        and destroys OpenCV windows cleanly.
+        Normal Q-key exit releases camera resources and destroys OpenCV windows cleanly.
         """
-        exit_modes = [
-            ("quit_key_q", lambda mocks: setattr(mocks["waitKey"], "return_value", ord("q"))),
-            ("stream_eof", lambda mocks: setattr(mocks["cap"].read, "return_value", (False, None))),
-        ]
+        with ExitStack() as stack:
+            mocks = self._enter_runtime_patches(stack, is_opened=True, session_id="test_step_4_1")
+            mocks["waitKey"].return_value = ord("q")
 
-        for mode_name, configure_exit in exit_modes:
-            with self.subTest(exit_mode=mode_name):
-                with ExitStack() as stack:
-                    mocks = self._enter_runtime_patches(stack, is_opened=True, session_id="test_step_4_1")
-                    configure_exit(mocks)
+            with self.assertLogs(attendance_yolo.logger, level="INFO") as log_ctx:
+                result = attendance_yolo.main()
 
-                    with self.assertLogs(attendance_yolo.logger, level="INFO") as log_ctx:
-                        result = attendance_yolo.main()
-
-                    self.assertTrue(result)
-                    self.assertTrue(any("stopped safely" in msg for msg in log_ctx.output))
-                    mocks["cap"].release.assert_called_once()
-                    mocks["destroy"].assert_called_once()
+            self.assertTrue(result)
+            self.assertTrue(any("stopped safely" in msg for msg in log_ctx.output))
+            mocks["cap"].release.assert_called_once()
+            mocks["destroy"].assert_called_once()
 
     def test_camera_initialization_failure_handled(self):
         """
@@ -227,18 +224,19 @@ class TestRecognitionThrottling(_RuntimeTestBase):
     def _configure_frame_script(self, stack: ExitStack, mocks: dict, frame_script: list, start_time: float = 1700000000.0):
         """
         Drive attendance_yolo.main() through a scripted sequence of (dt, results) frames
-        followed by clean EOF, with deterministic timestamps.
+        with deterministic timestamps, terminating normally via Q key after the final frame.
         """
         sim_clock = [start_time]
         stack.enter_context(patch("time.time", side_effect=lambda: sim_clock[0]))
-        mocks["waitKey"].return_value = 0  # Do not quit on 'q'; terminate via stream EOF
+        mocks["waitKey"].return_value = 0
 
         def frame_generator():
-            for dt, results in frame_script:
+            total = len(frame_script)
+            for idx, (dt, results) in enumerate(frame_script):
                 sim_clock[0] += dt
                 mocks["yolo"].track.return_value = results
+                mocks["waitKey"].return_value = ord("q") if idx == total - 1 else 0
                 yield (True, self.dummy_frame.copy())
-            yield (False, None)
 
         mocks["cap"].read.side_effect = frame_generator()
         return sim_clock
@@ -479,6 +477,202 @@ class TestRecognitionThrottling(_RuntimeTestBase):
         # Marked student with strict majority history skips (including case-insensitive normalization)
         self.assertFalse(attendance_yolo.should_run_recognition("Alice", 40, 40, mgr, ["Alice"]))
         self.assertFalse(attendance_yolo.should_run_recognition(" alice ", 40, 40, mgr, ["Unknown", " alice ", " alice "]))
+
+
+class TestCameraFailureTolerance(_RuntimeTestBase):
+    """Phase 4 Step 4.3: Transient camera frame failure tolerance tests."""
+
+    def test_transient_failed_reads_recover_and_continue_session(self):
+        """
+        Temporary failed camera reads within tolerance are skipped safely and
+        the session recovers automatically when valid frames resume.
+        """
+        with ExitStack() as stack:
+            mocks = self._enter_runtime_patches(stack, session_id="test_step_4_3_recover", recognition_interval=1)
+            stack.enter_context(patch.object(attendance_yolo.config, "MAX_CAMERA_READ_FAILURES", 3))
+            stack.enter_context(patch.object(attendance_yolo.config, "MIN_TIME_SECONDS", 0.0))
+            stack.enter_context(patch.object(attendance_yolo.config, "MIN_FRAMES", 2))
+            mocks["recognize"].return_value = "Alice"
+
+            sim_clock = [1700000000.0]
+            stack.enter_context(patch("time.time", side_effect=lambda: sim_clock[0]))
+
+            def read_gen():
+                # 2 transient failures (within limit 3), then 2 valid frames ending via 'q'
+                yield (False, None)
+                yield (True, None)
+                sim_clock[0] += 0.1
+                mocks["waitKey"].return_value = 0
+                yield (True, self.dummy_frame.copy())
+                sim_clock[0] += 0.1
+                mocks["waitKey"].return_value = ord("q")
+                yield (True, self.dummy_frame.copy())
+
+            mocks["cap"].read.side_effect = read_gen()
+
+            with self.assertLogs(attendance_yolo.logger, level="INFO") as log_ctx:
+                result = attendance_yolo.main()
+
+        self.assertTrue(result)
+        self.assertEqual(mocks["cap"].read.call_count, 4)
+        self.assertEqual(mocks["yolo"].track.call_count, 2)
+        self.assertEqual(mocks["recognize"].call_count, 2)
+        self.assertTrue(any("recovered after 2 consecutive failed read" in msg for msg in log_ctx.output))
+
+        with open(self.csv_path, "r", newline="", encoding="utf-8") as f:
+            rows = list(csv.reader(f))[1:]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][1], "Alice")
+        mocks["cap"].release.assert_called_once()
+        mocks["destroy"].assert_called_once()
+
+    def test_consecutive_failure_counter_resets_after_valid_frame(self):
+        """
+        Total failures over a long run may exceed the limit as long as valid frames
+        reset the consecutive failure counter before exceeding tolerance.
+        """
+        with ExitStack() as stack:
+            mocks = self._enter_runtime_patches(stack, session_id="test_step_4_3_reset", recognition_interval=1)
+            stack.enter_context(patch.object(attendance_yolo.config, "MAX_CAMERA_READ_FAILURES", 2))
+            empty_frame = np.empty((0, 0, 3), dtype=np.uint8)
+
+            def read_gen():
+                # 2 consecutive failures -> reset on valid frame -> 2 more failures -> valid frame & 'q'
+                yield (False, None)
+                yield (False, None)
+                mocks["waitKey"].return_value = 0
+                yield (True, self.dummy_frame.copy())
+                yield (True, empty_frame)
+                yield (True, None)
+                mocks["waitKey"].return_value = ord("q")
+                yield (True, self.dummy_frame.copy())
+
+            mocks["cap"].read.side_effect = read_gen()
+            result = attendance_yolo.main()
+
+        self.assertTrue(result)
+        # 4 failed reads total (> limit 2), never > 2 consecutive; only 2 valid frames processed
+        self.assertEqual(mocks["cap"].read.call_count, 6)
+        self.assertEqual(mocks["yolo"].track.call_count, 2)
+        mocks["cap"].release.assert_called_once()
+        mocks["destroy"].assert_called_once()
+
+    def test_persistent_failed_reads_exceed_limit_and_terminate_safely(self):
+        """
+        When consecutive camera failures exceed MAX_CAMERA_READ_FAILURES, logs a clear error
+        without excessive warning spam, cleans up camera and OpenCV windows, and returns False.
+        """
+        # Subcase A: Default small tolerance (3 allowed failures -> 4th exceeds limit)
+        with ExitStack() as stack:
+            mocks = self._enter_runtime_patches(stack, session_id="test_step_4_3_persist")
+            stack.enter_context(patch.object(attendance_yolo.config, "MAX_CAMERA_READ_FAILURES", 3))
+            mocks["cap"].read.return_value = (False, None)
+
+            with self.assertLogs(attendance_yolo.logger, level="WARNING") as log_ctx:
+                result = attendance_yolo.main()
+
+        self.assertFalse(result)
+        self.assertEqual(mocks["cap"].read.call_count, 4)
+        mocks["yolo"].track.assert_not_called()
+        mocks["recognize"].assert_not_called()
+        mocks["imshow"].assert_not_called()
+        mocks["cap"].release.assert_called_once()
+        mocks["destroy"].assert_called_once()
+
+        # Verify 1 transient warning + 1 terminal error (no per-frame warning spam)
+        warnings = [r for r in log_ctx.records if r.levelno == logging.WARNING]
+        errors = [r for r in log_ctx.records if r.levelno == logging.ERROR]
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("exceeded limit", errors[0].getMessage())
+
+        # Subcase B: Zero tolerance (MAX_CAMERA_READ_FAILURES = 0 -> 1st failure terminates)
+        with ExitStack() as stack:
+            mocks = self._enter_runtime_patches(stack, session_id="test_step_4_3_zero")
+            stack.enter_context(patch.object(attendance_yolo.config, "MAX_CAMERA_READ_FAILURES", 0))
+            mocks["cap"].read.return_value = (False, None)
+
+            with self.assertLogs(attendance_yolo.logger, level="ERROR") as log_ctx:
+                result = attendance_yolo.main()
+
+        self.assertFalse(result)
+        self.assertEqual(mocks["cap"].read.call_count, 1)
+        self.assertTrue(any("exceeded limit (0)" in m for m in log_ctx.output))
+        mocks["cap"].release.assert_called_once()
+        mocks["destroy"].assert_called_once()
+
+    def test_invalid_and_malformed_frames_not_passed_to_pipeline(self):
+        """
+        Invalid ret=False, None, empty, 1D, and unsupported-channel frames must never
+        reach YOLO tracking, recognition, OpenCV drawing, or attendance processing.
+        """
+        invalid_frames = [
+            (False, self.dummy_frame.copy()),
+            (True, None),
+            (True, np.empty((0, 0, 3), dtype=np.uint8)),
+            (True, np.zeros((100,), dtype=np.uint8)),
+            (True, np.zeros((10, 10, 2), dtype=np.uint8)),
+        ]
+
+        with ExitStack() as stack:
+            mocks = self._enter_runtime_patches(stack, session_id="test_step_4_3_invalid", recognition_interval=1)
+            stack.enter_context(patch.object(attendance_yolo.config, "MAX_CAMERA_READ_FAILURES", 5))
+            mock_update = stack.enter_context(
+                patch.object(AttendanceManager, "update_presence", wraps=AttendanceManager.update_presence, autospec=True)
+            )
+            mock_rect = stack.enter_context(patch("attendance_yolo.cv2.rectangle"))
+
+            def read_gen():
+                for bad in invalid_frames:
+                    yield bad
+                mocks["waitKey"].return_value = ord("q")
+                yield (True, self.dummy_frame.copy())
+
+            mocks["cap"].read.side_effect = read_gen()
+            result = attendance_yolo.main()
+
+        self.assertTrue(result)
+        self.assertEqual(mocks["cap"].read.call_count, len(invalid_frames) + 1)
+        self.assertEqual(mocks["yolo"].track.call_count, 1)
+        self.assertEqual(mocks["recognize"].call_count, 1)
+        self.assertEqual(mock_update.call_count, 1)
+        self.assertEqual(mock_rect.call_count, 1)
+        self.assertEqual(mocks["imshow"].call_count, 1)
+
+    def test_q_key_shutdown_intact_after_transient_failures(self):
+        """
+        Normal Q-key exit continues to work cleanly even after transient camera read failures.
+        """
+        with ExitStack() as stack:
+            mocks = self._enter_runtime_patches(stack, session_id="test_step_4_3_q")
+            stack.enter_context(patch.object(attendance_yolo.config, "MAX_CAMERA_READ_FAILURES", 3))
+
+            def read_gen():
+                yield (False, None)
+                mocks["waitKey"].return_value = ord("q")
+                yield (True, self.dummy_frame.copy())
+
+            mocks["cap"].read.side_effect = read_gen()
+            with self.assertLogs(attendance_yolo.logger, level="INFO") as log_ctx:
+                result = attendance_yolo.main()
+
+        self.assertTrue(result)
+        self.assertTrue(any("stopped safely" in msg for msg in log_ctx.output))
+        mocks["cap"].release.assert_called_once()
+        mocks["destroy"].assert_called_once()
+
+    def test_config_max_camera_read_failures_default_and_override(self):
+        """
+        Verify MAX_CAMERA_READ_FAILURES default and environment override in SystemConfig.
+        """
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MAX_CAMERA_READ_FAILURES", None)
+            cfg_default = SystemConfig()
+            self.assertEqual(cfg_default.MAX_CAMERA_READ_FAILURES, 5)
+
+        with patch.dict(os.environ, {"MAX_CAMERA_READ_FAILURES": "8"}):
+            cfg_override = SystemConfig()
+            self.assertEqual(cfg_override.MAX_CAMERA_READ_FAILURES, 8)
 
 
 if __name__ == "__main__":

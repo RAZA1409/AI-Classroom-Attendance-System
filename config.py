@@ -19,6 +19,7 @@ class SystemConfig:
         self.CAMERA_INDEX: int = int(os.getenv("CAMERA_INDEX", "0"))
         self.FRAME_WIDTH: int = int(os.getenv("FRAME_WIDTH", "640"))
         self.FRAME_HEIGHT: int = int(os.getenv("FRAME_HEIGHT", "480"))
+        self.MAX_CAMERA_READ_FAILURES: int = max(0, int(os.getenv("MAX_CAMERA_READ_FAILURES", "5")))
 
         # --- YOLO Person Detection & Tracking ---
         self.YOLO_MODEL_PATH: str = os.getenv("YOLO_MODEL_PATH", "yolov8n.pt")

@@ -9,8 +9,9 @@ import os
 import sys
 import time
 from collections import defaultdict
-from typing import Tuple, Optional, List, Dict
+from typing import Tuple, Optional, List, Dict, Any
 import cv2
+import numpy as np
 from ultralytics import YOLO
 
 from config import config
@@ -174,6 +175,19 @@ def should_run_recognition(
     return not attendance_mgr.is_marked(person_name)
 
 
+def is_valid_frame(ret: bool, frame: Any) -> bool:
+    """Return True if cap.read() returned a usable non-empty 2D/3D image frame."""
+    if not ret or frame is None or not isinstance(frame, np.ndarray):
+        return False
+    if frame.size == 0 or frame.ndim not in (2, 3):
+        return False
+    if frame.shape[0] <= 0 or frame.shape[1] <= 0:
+        return False
+    if frame.ndim == 3 and frame.shape[2] not in (1, 3, 4):
+        return False
+    return True
+
+
 def main() -> bool:
     """Run the live camera attendance tracking loop with guaranteed resource cleanup."""
     # ==============================
@@ -232,15 +246,44 @@ def main() -> bool:
         print("Press 'q' to quit")
 
         prev_time = 0
+        consecutive_read_failures = 0
+        max_read_failures = max(0, int(config.MAX_CAMERA_READ_FAILURES))
 
         # ==============================
         # 5. Main Camera Loop
         # ==============================
         while True:
             ret, frame = cap.read()
-            if not ret:
-                logger.warning("Camera stream terminated or frame could not be grabbed.")
-                break
+            if not is_valid_frame(ret, frame):
+                consecutive_read_failures += 1
+                if consecutive_read_failures > max_read_failures:
+                    logger.error(
+                        "Camera stream lost: %d consecutive invalid or failed frame reads exceeded limit (%d). Stopping safely.",
+                        consecutive_read_failures,
+                        max_read_failures,
+                    )
+                    print(f"❌ Camera stream lost after {consecutive_read_failures} consecutive failed reads.")
+                    return False
+
+                if consecutive_read_failures == 1:
+                    logger.warning(
+                        "Transient camera frame read failure detected (1/%d allowed); continuing...",
+                        max_read_failures,
+                    )
+                else:
+                    logger.debug(
+                        "Transient camera frame read failure (%d/%d).",
+                        consecutive_read_failures,
+                        max_read_failures,
+                    )
+                continue
+
+            if consecutive_read_failures > 0:
+                logger.info(
+                    "Camera stream recovered after %d consecutive failed read(s).",
+                    consecutive_read_failures,
+                )
+                consecutive_read_failures = 0
 
             # Resize frame for optimal FPS
             frame = cv2.resize(frame, (config.FRAME_WIDTH, config.FRAME_HEIGHT))
