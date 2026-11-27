@@ -8,8 +8,11 @@ EMA display smoothing, and AttendanceManager session management.
 import os
 import sys
 import time
-from collections import defaultdict
-from typing import Tuple, Optional, List, Dict, Any
+import queue
+import threading
+from collections import OrderedDict, defaultdict
+from dataclasses import dataclass
+from typing import Tuple, Optional, List, Dict, Any, Callable, Iterable
 import cv2
 import numpy as np
 from ultralytics import YOLO
@@ -188,6 +191,242 @@ def is_valid_frame(ret: bool, frame: Any) -> bool:
     return True
 
 
+@dataclass(frozen=True)
+class RecognitionJob:
+    """Immutable face recognition request queued for a tracked person_id."""
+
+    person_id: int
+    crop: np.ndarray
+
+
+@dataclass(frozen=True)
+class RecognitionResult:
+    """Result emitted by the background recognition worker for main-thread drain."""
+
+    person_id: int
+    predicted_name: Optional[str]
+    error: Optional[str] = None
+
+
+def apply_recognition_result(
+    person_id: int,
+    predicted_name: Optional[str],
+    track_meta: Dict[int, dict],
+    person_names: Dict[int, str],
+    name_history: Dict[int, List[str]],
+    voting_window_size: int = config.VOTING_WINDOW_SIZE,
+) -> Optional[str]:
+    """
+    Apply a completed recognition prediction to an active track on the main thread.
+
+    Ignores results for expired/removed tracks and failed/empty predictions so
+    stale results never resurrect purged tracks or corrupt voting history.
+    """
+    if person_id not in track_meta or not predicted_name:
+        return None
+
+    history = name_history[person_id]
+    history.append(predicted_name)
+    window_size = max(1, int(voting_window_size))
+    while len(history) > window_size:
+        history.pop(0)
+
+    final_name = max(set(history), key=history.count)
+    person_names[person_id] = final_name
+    return final_name
+
+
+class RecognitionWorker:
+    """
+    Single-thread asynchronous face recognition worker using a bounded
+    per-track latest-job coalescing queue and non-blocking result drain.
+    """
+
+    def __init__(
+        self,
+        database: Dict[str, List[Any]],
+        recognize_fn: Callable[..., str],
+        detector_backend: str,
+        threshold: float,
+        max_pending: int = 16,
+    ):
+        self._database = database
+        self._recognize_fn = recognize_fn
+        self._detector_backend = detector_backend
+        self._threshold = threshold
+        self._max_pending = max(1, int(max_pending))
+
+        self._cond = threading.Condition()
+        self._pending: "OrderedDict[int, RecognitionJob]" = OrderedDict()
+        self._in_flight_pid: Optional[int] = None
+        self._stop_requested = False
+        self._results: "queue.SimpleQueue[RecognitionResult]" = queue.SimpleQueue()
+        self._thread: Optional[threading.Thread] = None
+        self._error_count = 0
+
+    @property
+    def pending_count(self) -> int:
+        with self._cond:
+            return len(self._pending)
+
+    @property
+    def in_flight_person_id(self) -> Optional[int]:
+        with self._cond:
+            return self._in_flight_pid
+
+    @property
+    def error_count(self) -> int:
+        with self._cond:
+            return self._error_count
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> None:
+        """Start the single background recognition worker thread if not already running."""
+        with self._cond:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_requested = False
+            self._thread = threading.Thread(
+                target=self._run,
+                name="FaceRecognitionWorker",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def submit(self, person_id: int, crop: np.ndarray) -> bool:
+        """
+        Queue a recognition job for person_id without blocking the camera loop.
+
+        Prevents redundant submissions while person_id is already actively being
+        processed, and coalesces repeated pending submissions for the same
+        person_id into at most one fresh job within the bounded capacity.
+        """
+        if crop is None or not isinstance(crop, np.ndarray) or crop.size == 0:
+            return False
+
+        with self._cond:
+            if self._stop_requested or self._in_flight_pid == person_id:
+                return False
+            if person_id not in self._pending and len(self._pending) >= self._max_pending:
+                return False
+            self._pending[person_id] = RecognitionJob(person_id=person_id, crop=crop.copy())
+            self._cond.notify()
+            return True
+
+    def discard_tracks(self, person_ids: Iterable[int]) -> int:
+        """Remove queued jobs for expired tracks so inference is not wasted."""
+        removed = 0
+        with self._cond:
+            for pid in person_ids:
+                if self._pending.pop(pid, None) is not None:
+                    removed += 1
+            if removed:
+                self._cond.notify_all()
+        return removed
+
+    def drain_results(self) -> List[RecognitionResult]:
+        """Drain all completed recognition results without blocking."""
+        results: List[RecognitionResult] = []
+        while True:
+            try:
+                results.append(self._results.get_nowait())
+            except queue.Empty:
+                break
+        return results
+
+    def wait_until_idle(self, timeout: float = 2.0) -> bool:
+        """Wait until pending queue is empty and no job is in flight, or timeout expires."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._cond:
+            while not self._stop_requested and (self._pending or self._in_flight_pid is not None):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(timeout=remaining)
+            return True
+
+    def request_stop(self) -> None:
+        """Signal the worker to stop immediately and discard unstarted queued jobs."""
+        with self._cond:
+            self._stop_requested = True
+            self._pending.clear()
+            self._cond.notify_all()
+
+    def wait_stopped(self, timeout: float = 2.0) -> bool:
+        """Join the worker thread up to timeout without raising or self-joining."""
+        thread = self._thread
+        if thread is None:
+            return True
+        if threading.current_thread() is thread:
+            return False
+
+        thread.join(timeout=max(0.0, float(timeout)))
+        if thread.is_alive():
+            logger.warning(
+                "Recognition worker did not terminate within %.2fs; continuing shutdown.",
+                float(timeout),
+            )
+            return False
+
+        self._thread = None
+        return True
+
+    def stop(self, timeout: float = 2.0) -> bool:
+        """Request worker shutdown and wait up to timeout seconds."""
+        self.request_stop()
+        return self.wait_stopped(timeout=timeout)
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while not self._stop_requested and not self._pending:
+                    self._cond.wait()
+
+                if self._stop_requested:
+                    self._in_flight_pid = None
+                    self._cond.notify_all()
+                    return
+
+                _, job = self._pending.popitem(last=False)
+                self._in_flight_pid = job.person_id
+
+            predicted: Optional[str] = None
+            error_msg: Optional[str] = None
+            try:
+                predicted = self._recognize_fn(
+                    face_or_crop=job.crop,
+                    database=self._database,
+                    detector_backend=self._detector_backend,
+                    threshold=self._threshold,
+                )
+            except Exception as exc:
+                error_msg = f"{type(exc).__name__}: {exc}"
+                logger.error(
+                    "Recognition worker error for track %d: %s",
+                    job.person_id,
+                    exc,
+                )
+            finally:
+                with self._cond:
+                    self._in_flight_pid = None
+                    if error_msg is not None:
+                        self._error_count += 1
+                    should_emit = not self._stop_requested
+                    self._cond.notify_all()
+
+            if should_emit:
+                self._results.put(
+                    RecognitionResult(
+                        person_id=job.person_id,
+                        predicted_name=predicted,
+                        error=error_msg,
+                    )
+                )
+
+
 def main() -> bool:
     """Run the live camera attendance tracking loop with guaranteed resource cleanup."""
     # ==============================
@@ -233,12 +472,22 @@ def main() -> bool:
     # 4. Open Webcam & Protected Loop
     # ==============================
     cap = None
+    worker = None
     try:
         cap = cv2.VideoCapture(config.CAMERA_INDEX)
         if not cap.isOpened():
             logger.error("Camera index %d not accessible. Please check camera connection.", config.CAMERA_INDEX)
             print(f"❌ Camera (index {config.CAMERA_INDEX}) not accessible.")
             return False
+
+        worker = RecognitionWorker(
+            database=face_db,
+            recognize_fn=recognize_face,
+            detector_backend=config.FACE_DETECTOR_BACKEND,
+            threshold=config.RECOGNITION_THRESHOLD,
+            max_pending=config.RECOGNITION_MAX_PENDING,
+        )
+        worker.start()
 
         session_status = "RESUMING recovered session" if attendance_mgr.was_resumed else "Starting NEW session"
         logger.info(
@@ -316,7 +565,7 @@ def main() -> bool:
             # Stale Track Cleanup & Tracker-ID Memory Purge (Task B7)
             # MUST run BEFORE processing current frame detections so recycled IDs start fresh!
             # ==============================
-            cleanup_stale_tracks(
+            removed_ids = cleanup_stale_tracks(
                 track_meta=track_meta,
                 id_map=id_map,
                 person_names=person_names,
@@ -325,6 +574,20 @@ def main() -> bool:
                 current_time=current_time,
                 timeout=config.TRACK_TIMEOUT,
             )
+            if removed_ids:
+                worker.discard_tracks(removed_ids)
+
+            # Drain completed async recognition results on the main thread before evaluating detections
+            for recog_result in worker.drain_results():
+                if recog_result.error is None:
+                    apply_recognition_result(
+                        person_id=recog_result.person_id,
+                        predicted_name=recog_result.predicted_name,
+                        track_meta=track_meta,
+                        person_names=person_names,
+                        name_history=name_history,
+                        voting_window_size=config.VOTING_WINDOW_SIZE,
+                    )
 
             for r in results:
                 if r.boxes is None:
@@ -368,7 +631,7 @@ def main() -> bool:
 
                     frames = track_meta[person_id]["frame_count"]
 
-                    # Run face recognition periodically unless track identity is already marked present
+                    # Submit asynchronous recognition periodically unless track identity is already marked present
                     if should_run_recognition(
                         person_name=person_names.get(person_id),
                         frame_count=frames,
@@ -376,21 +639,7 @@ def main() -> bool:
                         attendance_mgr=attendance_mgr,
                         name_history=name_history.get(person_id),
                     ):
-                        predicted = recognize_face(
-                            face_or_crop=person_crop,
-                            database=face_db,
-                            detector_backend=config.FACE_DETECTOR_BACKEND,
-                            threshold=config.RECOGNITION_THRESHOLD,
-                        )
-                        name_history[person_id].append(predicted)
-
-                        # Maintain sliding voting window
-                        if len(name_history[person_id]) > config.VOTING_WINDOW_SIZE:
-                            name_history[person_id].pop(0)
-
-                        # Majority vote across recent window
-                        final_name = max(set(name_history[person_id]), key=name_history[person_id].count)
-                        person_names[person_id] = final_name
+                        worker.submit(person_id, person_crop)
 
                     name = person_names.get(person_id, "Detecting...")
 
@@ -451,6 +700,11 @@ def main() -> bool:
         raise
 
     finally:
+        if worker is not None:
+            try:
+                worker.request_stop()
+            except Exception as cleanup_err:
+                logger.warning("Error signaling recognition worker stop during cleanup: %s", cleanup_err)
         if cap is not None:
             try:
                 cap.release()
@@ -460,6 +714,11 @@ def main() -> bool:
             cv2.destroyAllWindows()
         except Exception as cleanup_err:
             logger.warning("Error closing OpenCV windows during cleanup: %s", cleanup_err)
+        if worker is not None:
+            try:
+                worker.wait_stopped(timeout=config.WORKER_SHUTDOWN_TIMEOUT)
+            except Exception as cleanup_err:
+                logger.warning("Error waiting for recognition worker shutdown: %s", cleanup_err)
 
 
 if __name__ == "__main__":

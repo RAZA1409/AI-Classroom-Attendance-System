@@ -34,6 +34,8 @@ class SystemConfig:
         self.RECOGNITION_THRESHOLD: float = float(os.getenv("RECOGNITION_THRESHOLD", "0.6"))
         self.RECOGNITION_INTERVAL: int = int(os.getenv("RECOGNITION_INTERVAL", "40"))
         self.VOTING_WINDOW_SIZE: int = int(os.getenv("VOTING_WINDOW_SIZE", "5"))
+        self.RECOGNITION_MAX_PENDING: int = max(1, int(os.getenv("RECOGNITION_MAX_PENDING", "16")))
+        self.WORKER_SHUTDOWN_TIMEOUT: float = max(0.1, float(os.getenv("WORKER_SHUTDOWN_TIMEOUT", "2.0")))
 
         # --- Face Quality Validation ---
         self.MIN_FACE_WIDTH: int = int(os.getenv("MIN_FACE_WIDTH", "40"))

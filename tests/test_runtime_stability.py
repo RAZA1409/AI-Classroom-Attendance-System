@@ -93,6 +93,16 @@ class _RuntimeTestBase(unittest.TestCase):
         mock_waitkey = stack.enter_context(patch("attendance_yolo.cv2.waitKey", return_value=ord("q")))
         mock_destroy = stack.enter_context(patch("attendance_yolo.cv2.destroyAllWindows"))
 
+        real_worker_cls = attendance_yolo.RecognitionWorker
+        created_workers = []
+
+        def make_worker(*args, **kwargs):
+            worker = real_worker_cls(*args, **kwargs)
+            created_workers.append(worker)
+            return worker
+
+        stack.enter_context(patch("attendance_yolo.RecognitionWorker", side_effect=make_worker))
+
         return {
             "cap": mock_cap,
             "vc_cls": mock_vc_cls,
@@ -101,6 +111,7 @@ class _RuntimeTestBase(unittest.TestCase):
             "imshow": mock_imshow,
             "waitKey": mock_waitkey,
             "destroy": mock_destroy,
+            "workers": created_workers,
         }
 
 
@@ -109,19 +120,31 @@ class TestCameraResourceCleanup(_RuntimeTestBase):
 
     def test_camera_released_on_loop_exception(self):
         """
-        Exceptions raised inside detection, recognition, drawing, or attendance processing
-        must execute cap.release() and cv2.destroyAllWindows() before propagating.
+        Unhandled exceptions raised inside main-loop detection, drawing, or attendance
+        processing must execute cap.release() and cv2.destroyAllWindows() before propagating.
         """
+        def inject_attendance_failure(mocks, stack):
+            stack.enter_context(
+                patch.object(AttendanceManager, "update_presence", side_effect=OSError("Attendance update error"))
+            )
+
+            def read_gen():
+                mocks["waitKey"].return_value = 0
+                yield (True, self.dummy_frame.copy())
+                if mocks["workers"]:
+                    mocks["workers"][-1].wait_until_idle(timeout=2.0)
+                mocks["waitKey"].return_value = ord("q")
+                yield (True, self.dummy_frame.copy())
+
+            mocks["cap"].read.side_effect = read_gen()
+
         stages = [
             ("detection", RuntimeError, lambda mocks, stack: setattr(mocks["yolo"].track, "side_effect", RuntimeError("YOLO track error"))),
-            ("recognition", ValueError, lambda mocks, stack: setattr(mocks["recognize"], "side_effect", ValueError("FaceNet error"))),
             ("drawing_rectangle", RuntimeError, lambda mocks, stack: stack.enter_context(
                 patch("attendance_yolo.cv2.rectangle", side_effect=RuntimeError("OpenCV draw error"))
             )),
             ("drawing_imshow", RuntimeError, lambda mocks, stack: setattr(mocks["imshow"], "side_effect", RuntimeError("OpenCV window error"))),
-            ("attendance", OSError, lambda mocks, stack: stack.enter_context(
-                patch.object(AttendanceManager, "update_presence", side_effect=OSError("Attendance update error"))
-            )),
+            ("attendance", OSError, inject_attendance_failure),
         ]
 
         for stage_name, exc_type, inject_failure in stages:
@@ -137,6 +160,33 @@ class TestCameraResourceCleanup(_RuntimeTestBase):
                     self.assertTrue(any("Unhandled error" in msg for msg in log_ctx.output))
                     mocks["cap"].release.assert_called_once()
                     mocks["destroy"].assert_called_once()
+
+    def test_worker_recognition_error_does_not_crash_loop_and_cleans_up(self):
+        """
+        Exceptions raised inside asynchronous recognize_face worker execution are logged
+        without crashing the main camera loop, and camera/window cleanup still executes on exit.
+        """
+        with ExitStack() as stack:
+            mocks = self._enter_runtime_patches(stack, is_opened=True, session_id="test_step_4_1_worker_err")
+            mocks["recognize"].side_effect = ValueError("FaceNet error")
+
+            def read_gen():
+                mocks["waitKey"].return_value = 0
+                yield (True, self.dummy_frame.copy())
+                if mocks["workers"]:
+                    mocks["workers"][-1].wait_until_idle(timeout=2.0)
+                mocks["waitKey"].return_value = ord("q")
+                yield (True, self.dummy_frame.copy())
+
+            mocks["cap"].read.side_effect = read_gen()
+
+            with self.assertLogs(attendance_yolo.logger, level="ERROR") as log_ctx:
+                result = attendance_yolo.main()
+
+        self.assertTrue(result)
+        self.assertTrue(any("Recognition worker error" in msg for msg in log_ctx.output))
+        mocks["cap"].release.assert_called_once()
+        mocks["destroy"].assert_called_once()
 
     def test_camera_released_on_keyboard_interrupt(self):
         """
@@ -234,9 +284,19 @@ class TestRecognitionThrottling(_RuntimeTestBase):
         def frame_generator():
             total = len(frame_script)
             for idx, (dt, results) in enumerate(frame_script):
+                if idx > 0 and mocks["workers"]:
+                    mocks["workers"][-1].wait_until_idle(timeout=2.0)
                 sim_clock[0] += dt
                 mocks["yolo"].track.return_value = results
-                mocks["waitKey"].return_value = ord("q") if idx == total - 1 else 0
+                if idx == total - 1:
+                    def wait_and_quit(*_args, **_kwargs):
+                        if mocks["workers"]:
+                            mocks["workers"][-1].wait_until_idle(timeout=2.0)
+                        return ord("q")
+                    mocks["waitKey"].side_effect = wait_and_quit
+                else:
+                    mocks["waitKey"].side_effect = None
+                    mocks["waitKey"].return_value = 0
                 yield (True, self.dummy_frame.copy())
 
         mocks["cap"].read.side_effect = frame_generator()
@@ -271,10 +331,10 @@ class TestRecognitionThrottling(_RuntimeTestBase):
             result = attendance_yolo.main()
 
         self.assertTrue(result)
-        # Frame 1 identifies track -> "Alice" (already marked); Frames 2..6 skip recognize_face
+        # Frame 1 submits track -> worker identifies "Alice" (already marked); Frames 2..6 skip recognize_face
         self.assertEqual(mocks["recognize"].call_count, 1)
 
-        # Case B: Newly marked mid-session (fresh CSV, marked on frame 2)
+        # Case B: Newly marked mid-session (fresh CSV, marked on frame 3 after async drain on frame 2)
         os.remove(self.csv_path)
         with ExitStack() as stack:
             mocks = self._enter_runtime_patches(stack, session_id="test_step_4_2_mid", recognition_interval=1)
@@ -287,8 +347,8 @@ class TestRecognitionThrottling(_RuntimeTestBase):
             result = attendance_yolo.main()
 
         self.assertTrue(result)
-        # Frames 1 & 2 run recognition while unmarked; Frame 2 marks Bob; Frames 3..6 skip
-        self.assertEqual(mocks["recognize"].call_count, 2)
+        # Frames 1..3 submit before Frame 3's update_presence marks Bob; Frames 4..6 skip
+        self.assertEqual(mocks["recognize"].call_count, 3)
         _, rows = self._read_csv_rows()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0][1], "Bob")
@@ -364,14 +424,14 @@ class TestRecognitionThrottling(_RuntimeTestBase):
             result = attendance_yolo.main()
 
         self.assertTrue(result)
-        self.assertEqual(mocks["recognize"].call_count, 2)
+        self.assertEqual(mocks["recognize"].call_count, 3)
         self.assertEqual(mocks["yolo"].track.call_count, 6)
-        self.assertEqual(mock_update.call_count, 6)
+        self.assertEqual(mock_update.call_count, 5)
         self.assertTrue(os.path.exists(self.marker_path))
 
         # Verify green Attendance Marked label rendered even on frames where recognition was skipped
         labels = [call.args[1] for call in mock_put_text.call_args_list if "Alice" in str(call.args[1])]
-        self.assertEqual(labels.count("Alice | Attendance Marked"), 5)
+        self.assertEqual(labels.count("Alice | Attendance Marked"), 4)
 
         _, rows = self._read_csv_rows()
         self.assertEqual(len(rows), 1)
@@ -390,16 +450,16 @@ class TestRecognitionThrottling(_RuntimeTestBase):
             stack.enter_context(patch.object(attendance_yolo.config, "MIN_FRAMES", 100))
             mock_put_text = stack.enter_context(patch("attendance_yolo.cv2.putText"))
 
-            # Track yolo_id=5 for Alice (2 frames -> 1 recognition call + 1 skip),
+            # Track yolo_id=5 for Alice (frame 1 submits -> frame 2 drains Alice & skips),
             # then absent for 3.0s (> TRACK_TIMEOUT) forcing stale cleanup,
-            # then recycled yolo_id=5 reappears for unmarked student Bob (2 frames -> 2 calls).
+            # then recycled yolo_id=5 reappears for unmarked student Bob (frames 4 & 5 submit).
             det_id_5 = self._make_mock_detection(yolo_id=5)
             frame_script = [
-                (0.1, det_id_5),  # Frame 1: Alice identified (recognize call #1)
-                (0.1, det_id_5),  # Frame 2: Alice already marked -> SKIPPED
+                (0.1, det_id_5),  # Frame 1: Detecting... -> submits Alice (call #1)
+                (0.1, det_id_5),  # Frame 2: Drains Alice (marked) -> SKIPPED
                 (3.0, []),        # Frame 3: Empty frame after 3.0s (> 2.0s) -> purges yolo_id=5
-                (0.1, det_id_5),  # Frame 4: Recycled yolo_id=5 is Bob -> MUST recognize (call #2)
-                (0.1, det_id_5),  # Frame 5: Bob unmarked -> MUST recognize (call #3)
+                (0.1, det_id_5),  # Frame 4: Recycled yolo_id=5 starts fresh -> submits Bob (call #2)
+                (0.1, det_id_5),  # Frame 5: Drains Bob (unmarked) -> submits Bob (call #3)
             ]
             mocks["recognize"].side_effect = ["Alice", "Bob", "Bob"]
             self._configure_frame_script(stack, mocks, frame_script)
@@ -414,9 +474,9 @@ class TestRecognitionThrottling(_RuntimeTestBase):
         self.assertEqual(
             rendered_labels,
             [
+                "Detecting... | Detecting...",
                 "Alice | Attendance Marked",
-                "Alice | Attendance Marked",
-                "Bob | Detecting 0s",
+                "Detecting... | Detecting...",
                 "Bob | Detecting 0s",
             ],
         )
@@ -499,14 +559,26 @@ class TestCameraFailureTolerance(_RuntimeTestBase):
             stack.enter_context(patch("time.time", side_effect=lambda: sim_clock[0]))
 
             def read_gen():
-                # 2 transient failures (within limit 3), then 2 valid frames ending via 'q'
+                # 2 transient failures (within limit 3), then 3 valid frames so async result
+                # from valid frame 1 updates presence on valid frames 2 & 3 (MIN_FRAMES=2), ending via 'q'
                 yield (False, None)
                 yield (True, None)
                 sim_clock[0] += 0.1
+                mocks["waitKey"].side_effect = None
                 mocks["waitKey"].return_value = 0
                 yield (True, self.dummy_frame.copy())
+                if mocks["workers"]:
+                    mocks["workers"][-1].wait_until_idle(timeout=2.0)
                 sim_clock[0] += 0.1
-                mocks["waitKey"].return_value = ord("q")
+                yield (True, self.dummy_frame.copy())
+                if mocks["workers"]:
+                    mocks["workers"][-1].wait_until_idle(timeout=2.0)
+                sim_clock[0] += 0.1
+                def wait_and_quit(*_args, **_kwargs):
+                    if mocks["workers"]:
+                        mocks["workers"][-1].wait_until_idle(timeout=2.0)
+                    return ord("q")
+                mocks["waitKey"].side_effect = wait_and_quit
                 yield (True, self.dummy_frame.copy())
 
             mocks["cap"].read.side_effect = read_gen()
@@ -515,9 +587,9 @@ class TestCameraFailureTolerance(_RuntimeTestBase):
                 result = attendance_yolo.main()
 
         self.assertTrue(result)
-        self.assertEqual(mocks["cap"].read.call_count, 4)
-        self.assertEqual(mocks["yolo"].track.call_count, 2)
-        self.assertEqual(mocks["recognize"].call_count, 2)
+        self.assertEqual(mocks["cap"].read.call_count, 5)
+        self.assertEqual(mocks["yolo"].track.call_count, 3)
+        self.assertEqual(mocks["recognize"].call_count, 3)
         self.assertTrue(any("recovered after 2 consecutive failed read" in msg for msg in log_ctx.output))
 
         with open(self.csv_path, "r", newline="", encoding="utf-8") as f:
@@ -617,7 +689,7 @@ class TestCameraFailureTolerance(_RuntimeTestBase):
 
         with ExitStack() as stack:
             mocks = self._enter_runtime_patches(stack, session_id="test_step_4_3_invalid", recognition_interval=1)
-            stack.enter_context(patch.object(attendance_yolo.config, "MAX_CAMERA_READ_FAILURES", 5))
+            stack.enter_context(patch.object(attendance_yolo.config, "MAX_CAMERA_READ_FAILURES", 6))
             mock_update = stack.enter_context(
                 patch.object(AttendanceManager, "update_presence", wraps=AttendanceManager.update_presence, autospec=True)
             )
@@ -626,6 +698,11 @@ class TestCameraFailureTolerance(_RuntimeTestBase):
             def read_gen():
                 for bad in invalid_frames:
                     yield bad
+                mocks["waitKey"].side_effect = None
+                mocks["waitKey"].return_value = 0
+                yield (True, self.dummy_frame.copy())
+                if mocks["workers"]:
+                    mocks["workers"][-1].wait_until_idle(timeout=2.0)
                 mocks["waitKey"].return_value = ord("q")
                 yield (True, self.dummy_frame.copy())
 
@@ -633,12 +710,12 @@ class TestCameraFailureTolerance(_RuntimeTestBase):
             result = attendance_yolo.main()
 
         self.assertTrue(result)
-        self.assertEqual(mocks["cap"].read.call_count, len(invalid_frames) + 1)
-        self.assertEqual(mocks["yolo"].track.call_count, 1)
-        self.assertEqual(mocks["recognize"].call_count, 1)
+        self.assertEqual(mocks["cap"].read.call_count, len(invalid_frames) + 2)
+        self.assertEqual(mocks["yolo"].track.call_count, 2)
+        self.assertEqual(mocks["recognize"].call_count, 2)
         self.assertEqual(mock_update.call_count, 1)
-        self.assertEqual(mock_rect.call_count, 1)
-        self.assertEqual(mocks["imshow"].call_count, 1)
+        self.assertEqual(mock_rect.call_count, 2)
+        self.assertEqual(mocks["imshow"].call_count, 2)
 
     def test_q_key_shutdown_intact_after_transient_failures(self):
         """
