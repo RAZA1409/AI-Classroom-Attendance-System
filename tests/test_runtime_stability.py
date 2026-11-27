@@ -82,11 +82,25 @@ class _RuntimeTestBase(unittest.TestCase):
         stack.enter_context(patch.object(attendance_yolo.config, "MAX_CAMERA_READ_FAILURES", 5))
 
         stack.enter_context(patch("attendance_yolo.verify_model_weights", return_value=True))
+        stack.enter_context(patch("attendance_yolo.verify_liveness_weights", return_value=(True, "OK")))
         stack.enter_context(patch("attendance_yolo.YOLO", return_value=mock_yolo_instance))
         stack.enter_context(
             patch("attendance_yolo.load_database", return_value={"Alice": [np.ones(512, dtype=np.float32)]})
         )
         mock_recognize = stack.enter_context(patch("attendance_yolo.recognize_face", return_value="Alice"))
+
+        def _recognize_with_live_adapter(**kwargs):
+            name = mock_recognize(
+                face_or_crop=kwargs.get("face_or_crop"),
+                database=kwargs.get("database"),
+                detector_backend=kwargs.get("detector_backend"),
+                threshold=kwargs.get("threshold"),
+            )
+            return name, 0.9, {"x": 10, "y": 10, "w": 50, "h": 50}, True, 0.95, "Live"
+
+        stack.enter_context(
+            patch("attendance_yolo.recognize_face_with_liveness", side_effect=_recognize_with_live_adapter)
+        )
 
         mock_vc_cls = stack.enter_context(patch("attendance_yolo.cv2.VideoCapture", return_value=mock_cap))
         mock_imshow = stack.enter_context(patch("attendance_yolo.cv2.imshow"))
@@ -474,9 +488,9 @@ class TestRecognitionThrottling(_RuntimeTestBase):
         self.assertEqual(
             rendered_labels,
             [
-                "Detecting... | Detecting...",
+                "Detecting... | Verifying Liveness",
                 "Alice | Attendance Marked",
-                "Detecting... | Detecting...",
+                "Detecting... | Verifying Liveness",
                 "Bob | Detecting 0s",
             ],
         )

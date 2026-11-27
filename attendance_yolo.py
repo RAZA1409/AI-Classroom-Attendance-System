@@ -19,7 +19,12 @@ from ultralytics import YOLO
 
 from config import config
 from logger import get_logger
-from face_database import load_database, recognize_face
+from face_database import (
+    load_database,
+    recognize_face,
+    recognize_face_with_liveness,
+    verify_liveness_weights,
+)
 from attendance_manager import AttendanceManager
 
 logger = get_logger("attendance_yolo")
@@ -90,6 +95,7 @@ def cleanup_stale_tracks(
     smoothed_boxes: Dict[int, tuple],
     current_time: float,
     timeout: float = config.TRACK_TIMEOUT,
+    liveness_state: Optional[Dict[int, dict]] = None,
 ) -> List[int]:
     """
     Purge tracks inactive for more than timeout seconds.
@@ -114,6 +120,8 @@ def cleanup_stale_tracks(
         person_names.pop(pid, None)
         name_history.pop(pid, None)
         smoothed_boxes.pop(pid, None)
+        if liveness_state is not None:
+            liveness_state.pop(pid, None)
 
     return remove_ids
 
@@ -157,16 +165,22 @@ def should_run_recognition(
     recognition_interval: int,
     attendance_mgr: AttendanceManager,
     name_history: Optional[List[str]] = None,
+    liveness_valid: Optional[bool] = None,
 ) -> bool:
     """
     Determine whether facial recognition should run for a track on the current frame.
 
     Skips redundant FaceNet512 inference once a track has a reliably established
-    identity that has already been marked present in the current attendance session.
-    Always preserves recognition for unknown, unrecognized, ambiguous, or unmarked people.
+    identity that has already been marked present in the current attendance session
+    and (when liveness is enforced) holds valid non-expired liveness.
+    Always preserves recognition for unknown, unrecognized, ambiguous, unmarked,
+    or liveness-unverified people.
     """
     if recognition_interval <= 0 or frame_count <= 0 or frame_count % recognition_interval != 0:
         return False
+
+    if liveness_valid is False:
+        return True
 
     if not person_name or person_name in ("Unknown", "Detecting..."):
         return True
@@ -205,7 +219,24 @@ class RecognitionResult:
 
     person_id: int
     predicted_name: Optional[str]
+    is_live: Optional[bool] = None
+    liveness_score: float = 0.0
     error: Optional[str] = None
+
+
+def is_liveness_valid(
+    liveness_entry: Optional[dict],
+    current_time: float,
+    validity_seconds: float,
+) -> bool:
+    """Return True only when liveness is verified live and within its TTL window."""
+    if not liveness_entry or liveness_entry.get("is_live") is not True:
+        return False
+    verified_at = liveness_entry.get("verified_at")
+    if verified_at is None:
+        return False
+    elapsed = current_time - verified_at
+    return 0.0 <= elapsed <= validity_seconds
 
 
 def apply_recognition_result(
@@ -215,17 +246,56 @@ def apply_recognition_result(
     person_names: Dict[int, str],
     name_history: Dict[int, List[str]],
     voting_window_size: int = config.VOTING_WINDOW_SIZE,
+    liveness_state: Optional[Dict[int, dict]] = None,
+    is_live: Optional[bool] = None,
+    liveness_score: float = 0.0,
+    current_time: Optional[float] = None,
+    liveness_voting_window: int = config.LIVENESS_VOTING_WINDOW,
 ) -> Optional[str]:
     """
-    Apply a completed recognition prediction to an active track on the main thread.
+    Apply a completed recognition and liveness prediction to an active track on the main thread.
 
-    Ignores results for expired/removed tracks and failed/empty predictions so
-    stale results never resurrect purged tracks or corrupt voting history.
+    Ignores results for expired/removed tracks so stale results never resurrect purged tracks.
+    Confirmed spoof results immediately invalidate liveness and clear unconfirmed identity state.
     """
-    if person_id not in track_meta or not predicted_name:
+    if person_id not in track_meta:
         return None
 
-    history = name_history[person_id]
+    if liveness_state is not None:
+        entry = liveness_state.setdefault(
+            person_id,
+            {"history": [], "is_live": None, "verified_at": None, "last_score": 0.0},
+        )
+        live_win = max(1, int(liveness_voting_window))
+        if is_live is False:
+            entry["history"].append(False)
+            while len(entry["history"]) > live_win:
+                entry["history"].pop(0)
+            entry["is_live"] = False
+            entry["verified_at"] = None
+            entry["last_score"] = float(liveness_score)
+            person_names.pop(person_id, None)
+            name_history.pop(person_id, None)
+            return None
+        elif is_live is True:
+            entry["history"].append(True)
+            while len(entry["history"]) > live_win:
+                entry["history"].pop(0)
+            entry["last_score"] = float(liveness_score)
+            if entry["history"].count(True) > len(entry["history"]) / 2:
+                entry["is_live"] = True
+                entry["verified_at"] = time.time() if current_time is None else float(current_time)
+            else:
+                entry["is_live"] = None
+                entry["verified_at"] = None
+
+        if is_live is not True or entry.get("is_live") is not True:
+            return None
+
+    if not predicted_name or predicted_name == "Spoof":
+        return None
+
+    history = name_history.setdefault(person_id, [])
     history.append(predicted_name)
     window_size = max(1, int(voting_window_size))
     while len(history) > window_size:
@@ -245,16 +315,22 @@ class RecognitionWorker:
     def __init__(
         self,
         database: Dict[str, List[Any]],
-        recognize_fn: Callable[..., str],
+        recognize_fn: Callable[..., Any],
         detector_backend: str,
         threshold: float,
         max_pending: int = 16,
+        liveness_enabled: bool = False,
+        liveness_threshold: float = 0.5,
+        weights_dir: str = "",
     ):
         self._database = database
         self._recognize_fn = recognize_fn
         self._detector_backend = detector_backend
         self._threshold = threshold
         self._max_pending = max(1, int(max_pending))
+        self._liveness_enabled = bool(liveness_enabled)
+        self._liveness_threshold = float(liveness_threshold)
+        self._weights_dir = str(weights_dir or "").strip()
 
         self._cond = threading.Condition()
         self._pending: "OrderedDict[int, RecognitionJob]" = OrderedDict()
@@ -394,14 +470,30 @@ class RecognitionWorker:
                 self._in_flight_pid = job.person_id
 
             predicted: Optional[str] = None
+            is_live: Optional[bool] = None
+            liveness_score: float = 0.0
             error_msg: Optional[str] = None
             try:
-                predicted = self._recognize_fn(
-                    face_or_crop=job.crop,
-                    database=self._database,
-                    detector_backend=self._detector_backend,
-                    threshold=self._threshold,
-                )
+                if self._liveness_enabled:
+                    outcome = self._recognize_fn(
+                        face_or_crop=job.crop,
+                        database=self._database,
+                        detector_backend=self._detector_backend,
+                        threshold=self._threshold,
+                        liveness_enabled=True,
+                        liveness_threshold=self._liveness_threshold,
+                        weights_dir=self._weights_dir or None,
+                    )
+                    predicted, _, _, is_live, liveness_score, _ = outcome
+                else:
+                    predicted = self._recognize_fn(
+                        face_or_crop=job.crop,
+                        database=self._database,
+                        detector_backend=self._detector_backend,
+                        threshold=self._threshold,
+                    )
+                    is_live = True
+                    liveness_score = 1.0
             except Exception as exc:
                 error_msg = f"{type(exc).__name__}: {exc}"
                 logger.error(
@@ -411,30 +503,37 @@ class RecognitionWorker:
                 )
             finally:
                 with self._cond:
+                    if not self._stop_requested:
+                        self._results.put(
+                            RecognitionResult(
+                                person_id=job.person_id,
+                                predicted_name=predicted,
+                                is_live=is_live,
+                                liveness_score=float(liveness_score),
+                                error=error_msg,
+                            )
+                        )
                     self._in_flight_pid = None
                     if error_msg is not None:
                         self._error_count += 1
-                    should_emit = not self._stop_requested
                     self._cond.notify_all()
-
-            if should_emit:
-                self._results.put(
-                    RecognitionResult(
-                        person_id=job.person_id,
-                        predicted_name=predicted,
-                        error=error_msg,
-                    )
-                )
 
 
 def main() -> bool:
     """Run the live camera attendance tracking loop with guaranteed resource cleanup."""
     # ==============================
-    # 1. Preflight Validation (Task B6)
+    # 1. Preflight Validation (Task B6 & V2.2 Liveness)
     # ==============================
     if not verify_model_weights(config.YOLO_MODEL_PATH):
         print(f"❌ Error: YOLO model weights '{config.YOLO_MODEL_PATH}' not found locally.")
         exit(1)
+
+    if config.LIVENESS_ENABLED:
+        liveness_ok, liveness_msg = verify_liveness_weights(config.LIVENESS_WEIGHTS_DIR)
+        if not liveness_ok:
+            logger.error("Liveness preflight failed: %s", liveness_msg)
+            print(f"❌ Error: {liveness_msg}")
+            return False
 
     logger.info("Loading YOLO model: %s", config.YOLO_MODEL_PATH)
     model = YOLO(config.YOLO_MODEL_PATH)
@@ -445,7 +544,7 @@ def main() -> bool:
         logger.warning("Face database is empty or not found. All faces will be classified as 'Unknown'.")
 
     # ==============================
-    # 2. Tracking State & Structures (Task B7)
+    # 2. Tracking State & Structures (Task B7 & V2.2 Liveness)
     # ==============================
     id_map = {}            # yolo_tracker_id -> person_id
     next_person_id = 1
@@ -454,6 +553,7 @@ def main() -> bool:
     person_names = {}      # person_id -> current_majority_name
     name_history = defaultdict(list)  # person_id -> list of last N predictions
     smoothed_boxes = {}    # person_id -> (sx1, sy1, sx2, sy2)
+    liveness_state = {}    # person_id -> {history, is_live, verified_at, last_score}
 
     # ==============================
     # 3. Attendance Manager Initialization
@@ -482,10 +582,13 @@ def main() -> bool:
 
         worker = RecognitionWorker(
             database=face_db,
-            recognize_fn=recognize_face,
+            recognize_fn=recognize_face_with_liveness if config.LIVENESS_ENABLED else recognize_face,
             detector_backend=config.FACE_DETECTOR_BACKEND,
             threshold=config.RECOGNITION_THRESHOLD,
             max_pending=config.RECOGNITION_MAX_PENDING,
+            liveness_enabled=config.LIVENESS_ENABLED,
+            liveness_threshold=config.LIVENESS_THRESHOLD,
+            weights_dir=config.LIVENESS_WEIGHTS_DIR,
         )
         worker.start()
 
@@ -573,6 +676,7 @@ def main() -> bool:
                 smoothed_boxes=smoothed_boxes,
                 current_time=current_time,
                 timeout=config.TRACK_TIMEOUT,
+                liveness_state=liveness_state,
             )
             if removed_ids:
                 worker.discard_tracks(removed_ids)
@@ -587,6 +691,11 @@ def main() -> bool:
                         person_names=person_names,
                         name_history=name_history,
                         voting_window_size=config.VOTING_WINDOW_SIZE,
+                        liveness_state=liveness_state if config.LIVENESS_ENABLED else None,
+                        is_live=recog_result.is_live,
+                        liveness_score=recog_result.liveness_score,
+                        current_time=current_time,
+                        liveness_voting_window=config.LIVENESS_VOTING_WINDOW,
                     )
 
             for r in results:
@@ -630,33 +739,50 @@ def main() -> bool:
                         continue
 
                     frames = track_meta[person_id]["frame_count"]
+                    liveness_entry = liveness_state.get(person_id)
+                    live_valid = (
+                        is_liveness_valid(liveness_entry, current_time, config.LIVENESS_VALIDITY_SECONDS)
+                        if config.LIVENESS_ENABLED
+                        else True
+                    )
 
-                    # Submit asynchronous recognition periodically unless track identity is already marked present
+                    # Submit asynchronous recognition periodically unless marked with valid liveness
                     if should_run_recognition(
                         person_name=person_names.get(person_id),
                         frame_count=frames,
                         recognition_interval=config.RECOGNITION_INTERVAL,
                         attendance_mgr=attendance_mgr,
                         name_history=name_history.get(person_id),
+                        liveness_valid=live_valid if config.LIVENESS_ENABLED else None,
                     ):
                         worker.submit(person_id, person_crop)
 
                     name = person_names.get(person_id, "Detecting...")
 
                     # ==============================
-                    # Attendance & Presence Evaluation
+                    # Attendance & Presence Evaluation (Gated on Liveness)
                     # ==============================
-                    if name not in ("Unknown", "Detecting..."):
+                    if config.LIVENESS_ENABLED and liveness_entry and liveness_entry.get("is_live") is False:
+                        label = "Spoof Detected | Blocked"
+                        color = (0, 0, 255)
+                    elif config.LIVENESS_ENABLED and not live_valid:
+                        if name not in ("Unknown", "Detecting..."):
+                            label = f"{name} | Verifying Liveness"
+                        else:
+                            label = "Detecting... | Verifying Liveness"
+                        color = (0, 255, 255)
+                    elif name not in ("Unknown", "Detecting..."):
                         is_marked, status = attendance_mgr.update_presence(name, current_time)
                         color = (0, 255, 0) if is_marked else (0, 255, 255)
+                        label = f"{name} | {status}"
                     elif name == "Unknown":
                         status = "Unknown"
                         color = (0, 0, 255)
+                        label = f"{name} | {status}"
                     else:
                         status = "Detecting..."
                         color = (0, 255, 255)
-
-                    label = f"{name} | {status}"
+                        label = f"{name} | {status}"
 
                     # Draw bounding box using smoothed display coordinates
                     cv2.rectangle(annotated, (sx1, sy1), (sx2, sy2), color, 2)

@@ -12,6 +12,7 @@ to persistent logs.
 
 import os
 import pickle
+import hashlib
 import numpy as np
 import cv2
 from typing import Dict, List, Tuple, Optional, Any
@@ -21,6 +22,19 @@ from config import config
 from logger import get_logger
 
 logger = get_logger("face_database")
+
+FASNET_WEIGHT_SPECS = (
+    {
+        "filename": "2.7_80x80_MiniFASNetV2.pth",
+        "url": "https://github.com/minivision-ai/Silent-Face-Anti-Spoofing/raw/master/resources/anti_spoof_models/2.7_80x80_MiniFASNetV2.pth",
+    },
+    {
+        "filename": "4_0_0_80x80_MiniFASNetV1SE.pth",
+        "url": "https://github.com/minivision-ai/Silent-Face-Anti-Spoofing/raw/master/resources/anti_spoof_models/4_0_0_80x80_MiniFASNetV1SE.pth",
+    },
+)
+
+_LIVENESS_MODEL_CACHE: Dict[str, Any] = {}
 
 
 def load_database(path: Optional[str] = None) -> Dict[str, List[Any]]:
@@ -273,6 +287,236 @@ def extract_embedding(
         return None
 
 
+def resolve_liveness_weights_dir(weights_dir: Optional[str] = None) -> str:
+    """
+    Resolve the local directory containing FasNet anti-spoofing weights.
+    Uses explicit weights_dir, then config.LIVENESS_WEIGHTS_DIR, otherwise
+    DeepFace's standard local weights directory (<DEEPFACE_HOME>/.deepface/weights).
+    """
+    candidate = weights_dir if (weights_dir and str(weights_dir).strip()) else config.LIVENESS_WEIGHTS_DIR
+    if candidate and str(candidate).strip():
+        return os.path.abspath(str(candidate).strip())
+
+    from deepface.commons import folder_utils
+
+    return os.path.normpath(os.path.join(folder_utils.get_deepface_home(), ".deepface", "weights"))
+
+
+def _compute_sha256(file_path: str) -> str:
+    digest = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_liveness_weights(
+    weights_dir: Optional[str] = None,
+    expected_sha256: Optional[Dict[str, str]] = None,
+) -> Tuple[bool, str]:
+    """
+    Verify that required FasNet anti-spoofing weights exist locally and are
+    non-empty (and match optional SHA-256 digests) without triggering downloads.
+    """
+    target_dir = resolve_liveness_weights_dir(weights_dir)
+    missing_or_invalid: List[str] = []
+
+    for spec in FASNET_WEIGHT_SPECS:
+        filename = spec["filename"]
+        file_path = os.path.join(target_dir, filename)
+        if not os.path.isfile(file_path):
+            missing_or_invalid.append(f"{filename} (missing)")
+            continue
+
+        try:
+            size = os.path.getsize(file_path)
+        except OSError as exc:
+            missing_or_invalid.append(f"{filename} (unreadable: {exc})")
+            continue
+
+        if size <= 0:
+            missing_or_invalid.append(f"{filename} (empty 0-byte file)")
+            continue
+
+        if expected_sha256 and filename in expected_sha256:
+            expected_hex = expected_sha256[filename].strip().lower()
+            actual_hex = _compute_sha256(file_path).lower()
+            if actual_hex != expected_hex:
+                missing_or_invalid.append(f"{filename} (SHA-256 mismatch)")
+
+    if missing_or_invalid:
+        sources = "; ".join(f"{s['filename']} -> {s['url']}" for s in FASNET_WEIGHT_SPECS)
+        return (
+            False,
+            f"FasNet liveness weights unavailable in '{target_dir}': "
+            f"{', '.join(missing_or_invalid)}. "
+            f"Automatic downloads are disabled. Obtain the verified MiniFASNet weights ({sources}) "
+            f"and place them into '{target_dir}' (or set LIVENESS_WEIGHTS_DIR).",
+        )
+
+    return True, "OK"
+
+
+def clear_liveness_model_cache() -> None:
+    """Clear cached in-memory FasNet model instances (primarily for tests)."""
+    _LIVENESS_MODEL_CACHE.clear()
+
+
+def _load_fasnet_model(
+    weights_dir: Optional[str] = None,
+    expected_sha256: Optional[Dict[str, str]] = None,
+) -> Any:
+    """
+    Load DeepFace's FasNet ensemble strictly from verified local weights using
+    weights_only=True so no remote downloads or unsafe pickle execution occur.
+    """
+    target_dir = resolve_liveness_weights_dir(weights_dir)
+    is_valid, reason = verify_liveness_weights(target_dir, expected_sha256=expected_sha256)
+    if not is_valid:
+        raise FileNotFoundError(reason)
+
+    if target_dir in _LIVENESS_MODEL_CACHE and expected_sha256 is None:
+        return _LIVENESS_MODEL_CACHE[target_dir]
+
+    import torch
+    from deepface.models.spoofing import FasNet, FasNetBackbone
+
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    first_model = FasNetBackbone.MiniFASNetV2(conv6_kernel=(5, 5)).to(device)
+    second_model = FasNetBackbone.MiniFASNetV1SE(conv6_kernel=(5, 5)).to(device)
+
+    for model, filename in (
+        (first_model, FASNET_WEIGHT_SPECS[0]["filename"]),
+        (second_model, FASNET_WEIGHT_SPECS[1]["filename"]),
+    ):
+        weight_path = os.path.join(target_dir, filename)
+        state_dict = torch.load(weight_path, map_location=device, weights_only=True)
+        if not isinstance(state_dict, dict) or not state_dict:
+            raise ValueError(f"Invalid FasNet state dictionary in '{weight_path}'")
+
+        first_key = next(iter(state_dict))
+        if isinstance(first_key, str) and first_key.startswith("module."):
+            state_dict = {
+                (k[7:] if isinstance(k, str) and k.startswith("module.") else k): v
+                for k, v in state_dict.items()
+            }
+        model.load_state_dict(state_dict)
+        model.eval()
+
+    fasnet_instance = object.__new__(FasNet.Fasnet)
+    fasnet_instance.device = device
+    fasnet_instance.first_model = first_model
+    fasnet_instance.second_model = second_model
+
+    if expected_sha256 is None:
+        _LIVENESS_MODEL_CACHE[target_dir] = fasnet_instance
+    return fasnet_instance
+
+
+def evaluate_liveness(
+    image_or_crop: np.ndarray,
+    facial_area: Optional[dict],
+    liveness_threshold: Optional[float] = None,
+    weights_dir: Optional[str] = None,
+    expected_sha256: Optional[Dict[str, str]] = None,
+) -> Tuple[Optional[bool], float, str]:
+    """
+    Evaluate passive anti-spoofing liveness on a validated face region using FasNet.
+
+    Returns:
+        (is_live: Optional[bool], score: float, reason: str)
+        - True: live face confirmed at or above threshold
+        - False: spoof detected (FasNet predicted non-live class)
+        - None: inconclusive or model/weights unavailable (fail-closed)
+    """
+    if (
+        image_or_crop is None
+        or not isinstance(image_or_crop, np.ndarray)
+        or image_or_crop.size == 0
+        or image_or_crop.ndim != 3
+        or image_or_crop.shape[2] != 3
+    ):
+        return None, 0.0, "Invalid image for liveness check"
+
+    img_h, img_w = image_or_crop.shape[:2]
+    if img_h < 4 or img_w < 4:
+        return None, 0.0, "Image too small for liveness check"
+
+    if not isinstance(facial_area, dict):
+        return None, 0.0, "Missing facial_area for liveness check"
+
+    try:
+        fx = int(facial_area["x"])
+        fy = int(facial_area["y"])
+        fw = int(facial_area["w"])
+        fh = int(facial_area["h"])
+    except (KeyError, TypeError, ValueError):
+        return None, 0.0, "Invalid facial_area coordinates for liveness check"
+
+    cx1 = max(0, fx)
+    cy1 = max(0, fy)
+    cx2 = min(img_w, fx + fw)
+    cy2 = min(img_h, fy + fh)
+    clamped_w = cx2 - cx1
+    clamped_h = cy2 - cy1
+    if clamped_w < 2 or clamped_h < 2:
+        return None, 0.0, "Facial area out of bounds for liveness check"
+
+    threshold = config.LIVENESS_THRESHOLD if liveness_threshold is None else float(liveness_threshold)
+
+    try:
+        fasnet_model = _load_fasnet_model(weights_dir=weights_dir, expected_sha256=expected_sha256)
+    except Exception as exc:
+        logger.error("Liveness verification unavailable: %s", exc)
+        return None, 0.0, f"Liveness model unavailable: {exc}"
+
+    try:
+        is_real, raw_score = fasnet_model.analyze(
+            img=image_or_crop,
+            facial_area=(cx1, cy1, clamped_w, clamped_h),
+        )
+    except Exception as exc:
+        logger.error("Liveness inference failed: %s", exc)
+        return None, 0.0, f"Liveness inference error: {exc}"
+
+    try:
+        score = float(raw_score)
+    except (TypeError, ValueError):
+        return None, 0.0, "Invalid liveness score"
+
+    if not np.isfinite(score):
+        return None, 0.0, "Non-finite liveness score"
+
+    if not bool(is_real):
+        return False, score, f"Spoof detected (score={score:.2f})"
+
+    if score < threshold:
+        return None, score, f"Liveness confidence below threshold ({score:.2f} < {threshold:.2f})"
+
+    return True, score, "Live face confirmed"
+
+
+def _match_embedding(
+    embedding: np.ndarray,
+    database: Dict[str, List[Any]],
+    sim_threshold: float,
+) -> Tuple[str, float, str]:
+    """Match a face embedding against the database using cosine similarity."""
+    best_match = "Unknown"
+    best_score = -1.0
+
+    for name, embeddings in database.items():
+        for db_emb in embeddings:
+            score = cosine_similarity(embedding, db_emb)
+            if score > best_score:
+                best_score = score
+                best_match = name
+
+    if best_score >= sim_threshold:
+        return best_match, best_score, "Match confirmed"
+    return "Unknown", best_score, f"Similarity below threshold ({best_score:.2f} < {sim_threshold:.2f})"
+
+
 def recognize_face_detailed(
     face_or_crop: np.ndarray,
     database: Dict[str, List[Any]],
@@ -305,20 +549,65 @@ def recognize_face_detailed(
         return "Unknown", 0.0, facial_area, "Embedding extraction failed"
 
     # 3. Match against database
-    best_match = "Unknown"
-    best_score = -1.0
+    best_match, best_score, match_reason = _match_embedding(embedding, database, sim_threshold)
+    return best_match, best_score, facial_area, match_reason
 
-    for name, embeddings in database.items():
-        for db_emb in embeddings:
-            score = cosine_similarity(embedding, db_emb)
-            if score > best_score:
-                best_score = score
-                best_match = name
 
-    if best_score >= sim_threshold:
-        return best_match, best_score, facial_area, "Match confirmed"
+def recognize_face_with_liveness(
+    face_or_crop: np.ndarray,
+    database: Dict[str, List[Any]],
+    detector_backend: Optional[str] = None,
+    threshold: Optional[float] = None,
+    liveness_enabled: Optional[bool] = None,
+    liveness_threshold: Optional[float] = None,
+    weights_dir: Optional[str] = None,
+) -> Tuple[str, float, Optional[dict], Optional[bool], float, str]:
+    """
+    Integrated pipeline: single-face quality gate -> passive FasNet anti-spoofing ->
+    FaceNet512 embedding extraction and cosine similarity matching.
+
+    Spoof detections and unavailable/failed liveness checks fail closed and never
+    proceed to embedding extraction.
+    """
+    if face_or_crop is None or not isinstance(face_or_crop, np.ndarray) or face_or_crop.size == 0:
+        return "Unknown", 0.0, None, None, 0.0, "Invalid image"
+
+    # 1. Detect single face and enforce minimum size & blur checks
+    extracted_face, facial_area, status = detect_single_face(
+        face_or_crop,
+        detector_backend=detector_backend,
+    )
+    if extracted_face is None:
+        return "Unknown", 0.0, facial_area, None, 0.0, status
+
+    # 2. Evaluate passive anti-spoofing before biometric embedding extraction
+    use_liveness = config.LIVENESS_ENABLED if liveness_enabled is None else bool(liveness_enabled)
+    if use_liveness:
+        is_live, liveness_score, liveness_reason = evaluate_liveness(
+            image_or_crop=face_or_crop,
+            facial_area=facial_area,
+            liveness_threshold=liveness_threshold,
+            weights_dir=weights_dir,
+        )
+        if is_live is False:
+            return "Spoof", 0.0, facial_area, False, liveness_score, liveness_reason
+        if is_live is not True:
+            return "Unknown", 0.0, facial_area, None, liveness_score, liveness_reason
     else:
-        return "Unknown", best_score, facial_area, f"Similarity below threshold ({best_score:.2f} < {sim_threshold:.2f})"
+        is_live = True
+        liveness_score = 1.0
+
+    # 3. Match identity only after live face confirmation
+    if not database:
+        return "Unknown", 0.0, facial_area, is_live, liveness_score, "Database empty"
+
+    embedding = extract_embedding(extracted_face)
+    if embedding is None:
+        return "Unknown", 0.0, facial_area, is_live, liveness_score, "Embedding extraction failed"
+
+    sim_threshold = threshold if threshold is not None else config.RECOGNITION_THRESHOLD
+    best_match, best_score, match_reason = _match_embedding(embedding, database, sim_threshold)
+    return best_match, best_score, facial_area, is_live, liveness_score, match_reason
 
 
 def recognize_face(

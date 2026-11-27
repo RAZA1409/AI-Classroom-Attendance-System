@@ -37,6 +37,18 @@ class SystemConfig:
         self.RECOGNITION_MAX_PENDING: int = max(1, int(os.getenv("RECOGNITION_MAX_PENDING", "16")))
         self.WORKER_SHUTDOWN_TIMEOUT: float = max(0.1, float(os.getenv("WORKER_SHUTDOWN_TIMEOUT", "2.0")))
 
+        # --- Liveness Detection / Anti-Spoofing (V2.2) ---
+        self.LIVENESS_ENABLED: bool = os.getenv("LIVENESS_ENABLED", "true").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        self.LIVENESS_THRESHOLD: float = float(os.getenv("LIVENESS_THRESHOLD", "0.5"))
+        self.LIVENESS_VALIDITY_SECONDS: float = max(0.1, float(os.getenv("LIVENESS_VALIDITY_SECONDS", "6.0")))
+        self.LIVENESS_VOTING_WINDOW: int = max(1, int(os.getenv("LIVENESS_VOTING_WINDOW", "3")))
+        self.LIVENESS_WEIGHTS_DIR: str = os.getenv("LIVENESS_WEIGHTS_DIR", "").strip()
+
         # --- Face Quality Validation ---
         self.MIN_FACE_WIDTH: int = int(os.getenv("MIN_FACE_WIDTH", "40"))
         self.MIN_FACE_HEIGHT: int = int(os.getenv("MIN_FACE_HEIGHT", "40"))
