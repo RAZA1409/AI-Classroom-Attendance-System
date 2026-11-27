@@ -27,10 +27,12 @@ FASNET_WEIGHT_SPECS = (
     {
         "filename": "2.7_80x80_MiniFASNetV2.pth",
         "url": "https://github.com/minivision-ai/Silent-Face-Anti-Spoofing/raw/master/resources/anti_spoof_models/2.7_80x80_MiniFASNetV2.pth",
+        "sha256": "a5eb02e1843f19b5386b953cc4c9f011c3f985d0ee2bb9819eea9a142099bec0",
     },
     {
         "filename": "4_0_0_80x80_MiniFASNetV1SE.pth",
         "url": "https://github.com/minivision-ai/Silent-Face-Anti-Spoofing/raw/master/resources/anti_spoof_models/4_0_0_80x80_MiniFASNetV1SE.pth",
+        "sha256": "84ee1d37d96894d5e82de5a57df044ef80a58be2b218b5ed7cdfd875ec2f5990",
     },
 )
 
@@ -315,11 +317,21 @@ def verify_liveness_weights(
     expected_sha256: Optional[Dict[str, str]] = None,
 ) -> Tuple[bool, str]:
     """
-    Verify that required FasNet anti-spoofing weights exist locally and are
-    non-empty (and match optional SHA-256 digests) without triggering downloads.
+    Verify that required FasNet anti-spoofing weights exist locally, are non-empty,
+    and match their pinned SHA-256 digests without triggering downloads.
     """
     target_dir = resolve_liveness_weights_dir(weights_dir)
     missing_or_invalid: List[str] = []
+    hash_targets = {
+        spec["filename"]: str(spec.get("sha256", "")).strip() for spec in FASNET_WEIGHT_SPECS
+    }
+    if expected_sha256 is not None:
+        if not isinstance(expected_sha256, dict):
+            return False, "Invalid expected_sha256 mapping for FasNet liveness weights."
+        for spec in FASNET_WEIGHT_SPECS:
+            filename = spec["filename"]
+            if filename in expected_sha256:
+                hash_targets[filename] = str(expected_sha256[filename] or "").strip()
 
     for spec in FASNET_WEIGHT_SPECS:
         filename = spec["filename"]
@@ -338,9 +350,16 @@ def verify_liveness_weights(
             missing_or_invalid.append(f"{filename} (empty 0-byte file)")
             continue
 
-        if expected_sha256 and filename in expected_sha256:
-            expected_hex = expected_sha256[filename].strip().lower()
-            actual_hex = _compute_sha256(file_path).lower()
+        if filename in hash_targets:
+            expected_hex = str(hash_targets[filename] or "").strip().lower()
+            if not expected_hex:
+                missing_or_invalid.append(f"{filename} (missing pinned SHA-256)")
+                continue
+            try:
+                actual_hex = _compute_sha256(file_path).lower()
+            except OSError as exc:
+                missing_or_invalid.append(f"{filename} (unreadable: {exc})")
+                continue
             if actual_hex != expected_hex:
                 missing_or_invalid.append(f"{filename} (SHA-256 mismatch)")
 
@@ -375,7 +394,7 @@ def _load_fasnet_model(
     if not is_valid:
         raise FileNotFoundError(reason)
 
-    if target_dir in _LIVENESS_MODEL_CACHE and expected_sha256 is None:
+    if target_dir in _LIVENESS_MODEL_CACHE and not expected_sha256:
         return _LIVENESS_MODEL_CACHE[target_dir]
 
     import torch
@@ -408,7 +427,7 @@ def _load_fasnet_model(
     fasnet_instance.first_model = first_model
     fasnet_instance.second_model = second_model
 
-    if expected_sha256 is None:
+    if not expected_sha256:
         _LIVENESS_MODEL_CACHE[target_dir] = fasnet_instance
     return fasnet_instance
 

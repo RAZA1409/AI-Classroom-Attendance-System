@@ -59,6 +59,22 @@ class TestLivenessUnit(unittest.TestCase):
         rng = np.random.default_rng(42)
         return rng.integers(30, 220, size=(h, w, 3), dtype=np.uint8)
 
+    def _file_sha256(self, file_path: str) -> str:
+        digest = hashlib.sha256()
+        with open(file_path, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def _patched_specs_for_dir(self, weights_dir: str):
+        return tuple(
+            {
+                **spec,
+                "sha256": self._file_sha256(os.path.join(weights_dir, spec["filename"])),
+            }
+            for spec in FASNET_WEIGHT_SPECS
+        )
+
     def test_missing_and_empty_liveness_weights_fail_without_downloading(self):
         """Missing or 0-byte weights return actionable error and never invoke gdown/Fasnet."""
         missing_dir = os.path.join(self.test_dir, "missing_weights")
@@ -96,6 +112,7 @@ class TestLivenessUnit(unittest.TestCase):
             f.write(b"not_a_valid_torch_checkpoint_2")
 
         actual_h1 = hashlib.sha256(b"not_a_valid_torch_checkpoint_1").hexdigest()
+        actual_h2 = self._file_sha256(p2)
         ok_bad_hash, msg_bad_hash = verify_liveness_weights(
             weights_dir,
             expected_sha256={FASNET_WEIGHT_SPECS[0]["filename"]: "0" * 64},
@@ -105,11 +122,14 @@ class TestLivenessUnit(unittest.TestCase):
 
         ok_good_hash, _ = verify_liveness_weights(
             weights_dir,
-            expected_sha256={FASNET_WEIGHT_SPECS[0]["filename"]: actual_h1},
+            expected_sha256={
+                FASNET_WEIGHT_SPECS[0]["filename"]: actual_h1,
+                FASNET_WEIGHT_SPECS[1]["filename"]: actual_h2,
+            },
         )
         self.assertTrue(ok_good_hash)
 
-        # Corrupt checkpoint fails safely at load time without bypassing or downloading
+        # Corrupt checkpoint fails safely at hash check and at load time without bypassing or downloading
         with patch("deepface.commons.weight_utils.download_weights_if_necessary") as mock_dl:
             is_live, score, reason = evaluate_liveness(
                 self._make_sharp_crop(),
@@ -119,6 +139,20 @@ class TestLivenessUnit(unittest.TestCase):
             self.assertIsNone(is_live)
             self.assertEqual(score, 0.0)
             self.assertIn("unavailable", reason.lower())
+            self.assertIn("sha-256 mismatch", reason.lower())
+
+            is_live_corrupt, score_corrupt, reason_corrupt = evaluate_liveness(
+                self._make_sharp_crop(),
+                {"x": 20, "y": 20, "w": 60, "h": 60},
+                weights_dir=weights_dir,
+                expected_sha256={
+                    FASNET_WEIGHT_SPECS[0]["filename"]: actual_h1,
+                    FASNET_WEIGHT_SPECS[1]["filename"]: actual_h2,
+                },
+            )
+            self.assertIsNone(is_live_corrupt)
+            self.assertEqual(score_corrupt, 0.0)
+            self.assertIn("unavailable", reason_corrupt.lower())
             mock_dl.assert_not_called()
 
     def test_real_minifasnet_checkpoint_loading_and_analyze_api_compatibility(self):
@@ -137,8 +171,14 @@ class TestLivenessUnit(unittest.TestCase):
         # Exercise DataParallel "module." prefix stripping on second model
         prefixed_m2 = {f"module.{k}": v for k, v in m2.state_dict().items()}
 
-        torch.save(m1.state_dict(), os.path.join(weights_dir, FASNET_WEIGHT_SPECS[0]["filename"]))
-        torch.save(prefixed_m2, os.path.join(weights_dir, FASNET_WEIGHT_SPECS[1]["filename"]))
+        p1 = os.path.join(weights_dir, FASNET_WEIGHT_SPECS[0]["filename"])
+        p2 = os.path.join(weights_dir, FASNET_WEIGHT_SPECS[1]["filename"])
+        torch.save(m1.state_dict(), p1)
+        torch.save(prefixed_m2, p2)
+        synthetic_hashes = {
+            FASNET_WEIGHT_SPECS[0]["filename"]: self._file_sha256(p1),
+            FASNET_WEIGHT_SPECS[1]["filename"]: self._file_sha256(p2),
+        }
 
         with patch("deepface.commons.weight_utils.download_weights_if_necessary") as mock_dl:
             is_live, score, reason = evaluate_liveness(
@@ -146,6 +186,7 @@ class TestLivenessUnit(unittest.TestCase):
                 {"x": 30, "y": 20, "w": 70, "h": 80},
                 liveness_threshold=0.0,
                 weights_dir=weights_dir,
+                expected_sha256=synthetic_hashes,
             )
             mock_dl.assert_not_called()
 
@@ -316,9 +357,10 @@ class TestLivenessUnit(unittest.TestCase):
         for spec in FASNET_WEIGHT_SPECS:
             torch.save(payload, os.path.join(weights_dir, spec["filename"]))
 
-        with patch("face_database.detect_single_face") as mock_det, patch(
-            "face_database.extract_embedding"
-        ) as mock_emb:
+        patched_specs = self._patched_specs_for_dir(weights_dir)
+        with patch.object(face_database, "FASNET_WEIGHT_SPECS", patched_specs), patch(
+            "face_database.detect_single_face"
+        ) as mock_det, patch("face_database.extract_embedding") as mock_emb:
             mock_det.return_value = (
                 np.ones((80, 80, 3), dtype=np.float32),
                 {"x": 15, "y": 15, "w": 60, "h": 60},
@@ -341,6 +383,250 @@ class TestLivenessUnit(unittest.TestCase):
         self.assertEqual(live_score, 0.0)
         self.assertIn("unavailable", reason.lower())
         mock_emb.assert_not_called()
+
+    def test_pinned_sha256_matching_modified_and_missing_fail_closed(self):
+        """
+        Verified SHA-256 digests are pinned in FASNET_WEIGHT_SPECS and enforced by default:
+        - Matching hashes pass verification and load safely without downloads.
+        - Modifying a weight file on disk fails verification (even after cache warm-up).
+        - Deleting a weight file fails closed without calling extract_embedding() or downloading.
+        """
+        import torch
+        from deepface.models.spoofing import FasNetBackbone
+
+        pinned_by_name = {spec["filename"]: spec.get("sha256") for spec in FASNET_WEIGHT_SPECS}
+        self.assertEqual(
+            pinned_by_name,
+            {
+                "2.7_80x80_MiniFASNetV2.pth": "a5eb02e1843f19b5386b953cc4c9f011c3f985d0ee2bb9819eea9a142099bec0",
+                "4_0_0_80x80_MiniFASNetV1SE.pth": "84ee1d37d96894d5e82de5a57df044ef80a58be2b218b5ed7cdfd875ec2f5990",
+            },
+        )
+
+        weights_dir = os.path.join(self.test_dir, "pinned_weights")
+        os.makedirs(weights_dir, exist_ok=True)
+        p1 = os.path.join(weights_dir, FASNET_WEIGHT_SPECS[0]["filename"])
+        p2 = os.path.join(weights_dir, FASNET_WEIGHT_SPECS[1]["filename"])
+
+        torch.save(FasNetBackbone.MiniFASNetV2(conv6_kernel=(5, 5)).state_dict(), p1)
+        torch.save(FasNetBackbone.MiniFASNetV1SE(conv6_kernel=(5, 5)).state_dict(), p2)
+        matching_specs = self._patched_specs_for_dir(weights_dir)
+
+        with patch.object(face_database, "FASNET_WEIGHT_SPECS", matching_specs), patch(
+            "deepface.commons.weight_utils.download_weights_if_necessary"
+        ) as mock_dl, patch("face_database.detect_single_face") as mock_det, patch(
+            "face_database.extract_embedding"
+        ) as mock_emb:
+            mock_det.return_value = (
+                np.ones((80, 80, 3), dtype=np.float32),
+                {"x": 15, "y": 15, "w": 60, "h": 60},
+                "OK",
+            )
+
+            # 1. Matching hashes pass default verification (no expected_sha256 passed)
+            ok, msg = verify_liveness_weights(weights_dir)
+            self.assertTrue(ok)
+            self.assertEqual(msg, "OK")
+
+            is_live, score, _ = evaluate_liveness(
+                self._make_sharp_crop(160, 200),
+                {"x": 30, "y": 20, "w": 70, "h": 80},
+                liveness_threshold=0.0,
+                weights_dir=weights_dir,
+            )
+            self.assertIn(is_live, (True, False))
+            self.assertTrue(0.0 <= score <= 1.0)
+
+            # 2. Tampering 1 byte after cache warm-up fails verification and runtime inference
+            with open(p2, "ab") as f:
+                f.write(b"\x00")
+
+            ok_mod, msg_mod = verify_liveness_weights(weights_dir)
+            self.assertFalse(ok_mod)
+            self.assertIn("SHA-256 mismatch", msg_mod)
+
+            name_mod, sim_mod, _, is_live_mod, live_score_mod, reason_mod = recognize_face_with_liveness(
+                face_or_crop=self._make_sharp_crop(160, 200),
+                database={"Alice": [np.ones(512, dtype=np.float32)]},
+                liveness_enabled=True,
+                weights_dir=weights_dir,
+            )
+            self.assertEqual(name_mod, "Unknown")
+            self.assertEqual(sim_mod, 0.0)
+            self.assertIsNone(is_live_mod)
+            self.assertEqual(live_score_mod, 0.0)
+            self.assertIn("SHA-256 mismatch", reason_mod)
+
+            # 3. Missing file fails closed
+            os.remove(p1)
+            ok_miss, msg_miss = verify_liveness_weights(weights_dir)
+            self.assertFalse(ok_miss)
+            self.assertIn("(missing)", msg_miss)
+
+            name_miss, sim_miss, _, is_live_miss, live_score_miss, reason_miss = recognize_face_with_liveness(
+                face_or_crop=self._make_sharp_crop(160, 200),
+                database={"Alice": [np.ones(512, dtype=np.float32)]},
+                liveness_enabled=True,
+                weights_dir=weights_dir,
+            )
+            self.assertEqual(name_miss, "Unknown")
+            self.assertEqual(sim_miss, 0.0)
+            self.assertIsNone(is_live_miss)
+            self.assertEqual(live_score_miss, 0.0)
+            self.assertIn("(missing)", reason_miss)
+
+            mock_emb.assert_not_called()
+            mock_dl.assert_not_called()
+
+    def test_runtime_inference_enforces_pinned_hashes_without_bypass(self):
+        """
+        Valid PyTorch MiniFASNet checkpoints whose SHA-256 digests do not match the
+        production pinned hashes must NOT be loaded or bypassed during runtime inference.
+        """
+        import torch
+        from deepface.models.spoofing import FasNetBackbone
+
+        weights_dir = os.path.join(self.test_dir, "unpinned_valid_arch")
+        os.makedirs(weights_dir, exist_ok=True)
+        torch.save(
+            FasNetBackbone.MiniFASNetV2(conv6_kernel=(5, 5)).state_dict(),
+            os.path.join(weights_dir, FASNET_WEIGHT_SPECS[0]["filename"]),
+        )
+        torch.save(
+            FasNetBackbone.MiniFASNetV1SE(conv6_kernel=(5, 5)).state_dict(),
+            os.path.join(weights_dir, FASNET_WEIGHT_SPECS[1]["filename"]),
+        )
+
+        # Empty dict cannot bypass pinned SHA-256 checks
+        ok_empty_arg, msg_empty_arg = verify_liveness_weights(weights_dir, expected_sha256={})
+        self.assertFalse(ok_empty_arg)
+        self.assertIn("SHA-256 mismatch", msg_empty_arg)
+
+        with patch("deepface.commons.weight_utils.download_weights_if_necessary") as mock_dl, patch(
+            "face_database.detect_single_face"
+        ) as mock_det, patch("face_database.extract_embedding") as mock_emb:
+            mock_det.return_value = (
+                np.ones((80, 80, 3), dtype=np.float32),
+                {"x": 15, "y": 15, "w": 60, "h": 60},
+                "OK",
+            )
+            name, sim, _, is_live, live_score, reason = recognize_face_with_liveness(
+                face_or_crop=self._make_sharp_crop(160, 200),
+                database={"Alice": [np.ones(512, dtype=np.float32)]},
+                liveness_enabled=True,
+                weights_dir=weights_dir,
+            )
+
+        self.assertEqual(name, "Unknown")
+        self.assertEqual(sim, 0.0)
+        self.assertIsNone(is_live)
+        self.assertEqual(live_score, 0.0)
+        self.assertIn("SHA-256 mismatch", reason)
+        mock_emb.assert_not_called()
+        mock_dl.assert_not_called()
+
+    def test_partial_and_unknown_key_expected_sha256_cannot_skip_pinned_verification(self):
+        """
+        Partial or unknown-key expected_sha256 dictionaries must keep pinned SHA-256
+        enforcement active for all unmentioned FasNet files while preserving explicit overrides.
+        """
+        import torch
+        from deepface.models.spoofing import FasNetBackbone
+
+        weights_dir = os.path.join(self.test_dir, "partial_override_weights")
+        os.makedirs(weights_dir, exist_ok=True)
+        fn0 = FASNET_WEIGHT_SPECS[0]["filename"]
+        fn1 = FASNET_WEIGHT_SPECS[1]["filename"]
+        p0 = os.path.join(weights_dir, fn0)
+        p1 = os.path.join(weights_dir, fn1)
+
+        torch.save(FasNetBackbone.MiniFASNetV2(conv6_kernel=(5, 5)).state_dict(), p0)
+        torch.save(FasNetBackbone.MiniFASNetV1SE(conv6_kernel=(5, 5)).state_dict(), p1)
+        h0 = self._file_sha256(p0)
+        h1 = self._file_sha256(p1)
+
+        with patch("deepface.commons.weight_utils.download_weights_if_necessary") as mock_dl:
+            # 1. Unknown-key-only dictionary still enforces pinned hashes on BOTH files
+            ok_unknown, msg_unknown = verify_liveness_weights(
+                weights_dir,
+                expected_sha256={"one_file.pth": "dummy"},
+            )
+            self.assertFalse(ok_unknown)
+            self.assertIn(f"{fn0} (SHA-256 mismatch)", msg_unknown)
+            self.assertIn(f"{fn1} (SHA-256 mismatch)", msg_unknown)
+
+            is_live_unk, score_unk, reason_unk = evaluate_liveness(
+                self._make_sharp_crop(160, 200),
+                {"x": 30, "y": 20, "w": 70, "h": 80},
+                weights_dir=weights_dir,
+                expected_sha256={"one_file.pth": "dummy"},
+            )
+            self.assertIsNone(is_live_unk)
+            self.assertEqual(score_unk, 0.0)
+            self.assertIn("SHA-256 mismatch", reason_unk)
+
+            # 2a. Partial dictionary specifying only fn0 still verifies fn1 against its pinned hash
+            ok_partial_fail, msg_partial_fail = verify_liveness_weights(
+                weights_dir,
+                expected_sha256={fn0: h0},
+            )
+            self.assertFalse(ok_partial_fail)
+            self.assertNotIn(f"{fn0} (SHA-256 mismatch)", msg_partial_fail)
+            self.assertIn(f"{fn1} (SHA-256 mismatch)", msg_partial_fail)
+
+            is_live_pf, score_pf, reason_pf = evaluate_liveness(
+                self._make_sharp_crop(160, 200),
+                {"x": 30, "y": 20, "w": 70, "h": 80},
+                weights_dir=weights_dir,
+                expected_sha256={fn0: h0},
+            )
+            self.assertIsNone(is_live_pf)
+            self.assertEqual(score_pf, 0.0)
+            self.assertIn(f"{fn1} (SHA-256 mismatch)", reason_pf)
+
+            # 2b. Partial dictionary succeeds when unmentioned fn1 matches its pinned hash,
+            #     and fails again if fn1 is modified
+            partial_pinned_specs = (
+                {**FASNET_WEIGHT_SPECS[0], "sha256": "f" * 64},
+                {**FASNET_WEIGHT_SPECS[1], "sha256": h1},
+            )
+            with patch.object(face_database, "FASNET_WEIGHT_SPECS", partial_pinned_specs):
+                ok_partial_pass, msg_partial_pass = verify_liveness_weights(
+                    weights_dir,
+                    expected_sha256={fn0: h0},
+                )
+                self.assertTrue(ok_partial_pass)
+                self.assertEqual(msg_partial_pass, "OK")
+
+                is_live_pp, score_pp, _ = evaluate_liveness(
+                    self._make_sharp_crop(160, 200),
+                    {"x": 30, "y": 20, "w": 70, "h": 80},
+                    liveness_threshold=0.0,
+                    weights_dir=weights_dir,
+                    expected_sha256={fn0: h0},
+                )
+                self.assertIn(is_live_pp, (True, False))
+                self.assertTrue(0.0 <= score_pp <= 1.0)
+
+                # Explicit empty string value on fn0 fails closed
+                ok_blank, msg_blank = verify_liveness_weights(
+                    weights_dir,
+                    expected_sha256={fn0: ""},
+                )
+                self.assertFalse(ok_blank)
+                self.assertIn("missing pinned SHA-256", msg_blank)
+
+            # 3. Full explicit synthetic overrides continue to work
+            is_live_full, score_full, _ = evaluate_liveness(
+                self._make_sharp_crop(160, 200),
+                {"x": 30, "y": 20, "w": 70, "h": 80},
+                liveness_threshold=0.0,
+                weights_dir=weights_dir,
+                expected_sha256={fn0: h0, fn1: h1},
+            )
+            self.assertIn(is_live_full, (True, False))
+            self.assertTrue(0.0 <= score_full <= 1.0)
+            mock_dl.assert_not_called()
 
 
 class TestLivenessIntegration(_RuntimeTestBase):
@@ -367,6 +653,34 @@ class TestLivenessIntegration(_RuntimeTestBase):
 
         self.assertFalse(result)
         self.assertTrue(any("Liveness preflight failed" in m for m in log_ctx.output))
+        mock_yolo.assert_not_called()
+        mock_vc.assert_not_called()
+        mock_dl.assert_not_called()
+
+    def test_preflight_mismatched_sha256_weights_aborts_before_camera(self):
+        """When non-empty files fail pinned SHA-256 verification, main() aborts safely before VideoCapture."""
+        tampered_dir = os.path.join(self.test_dir, "tampered_liveness")
+        os.makedirs(tampered_dir, exist_ok=True)
+        for spec in FASNET_WEIGHT_SPECS:
+            with open(os.path.join(tampered_dir, spec["filename"]), "wb") as f:
+                f.write(b"tampered_non_empty_weights_payload")
+
+        with ExitStack() as stack:
+            mock_yolo = stack.enter_context(patch("attendance_yolo.YOLO"))
+            mock_vc = stack.enter_context(patch("attendance_yolo.cv2.VideoCapture"))
+            mock_dl = stack.enter_context(patch("deepface.commons.weight_utils.download_weights_if_necessary"))
+            stack.enter_context(patch("attendance_yolo.verify_model_weights", return_value=True))
+            stack.enter_context(patch.object(attendance_yolo.config, "LIVENESS_ENABLED", True))
+            stack.enter_context(patch.object(attendance_yolo.config, "LIVENESS_WEIGHTS_DIR", tampered_dir))
+            stack.enter_context(patch.object(attendance_yolo.config, "CSV_PATH", self.csv_path))
+            stack.enter_context(patch.object(attendance_yolo.config, "SESSION_MARKER_PATH", self.marker_path))
+            stack.enter_context(patch.object(attendance_yolo.config, "SESSION_ID", "liveness_preflight_sha256"))
+
+            with self.assertLogs(attendance_yolo.logger, level="ERROR") as log_ctx:
+                result = attendance_yolo.main()
+
+        self.assertFalse(result)
+        self.assertTrue(any("SHA-256 mismatch" in m for m in log_ctx.output))
         mock_yolo.assert_not_called()
         mock_vc.assert_not_called()
         mock_dl.assert_not_called()
