@@ -42,10 +42,16 @@ exports/
 yolov8n.pt
 models/
 
-# --- Session State ---
+# --- Session State & Sync Queue ---
 .active_session.json
 *.session.json
 .session_*.tmp
+sync_queue.db*
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
 
 # --- Environment & Secrets ---
 .env

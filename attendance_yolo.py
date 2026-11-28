@@ -7,6 +7,7 @@ EMA display smoothing, and AttendanceManager session management.
 
 import os
 import sys
+import sqlite3
 import time
 import queue
 import threading
@@ -26,6 +27,7 @@ from face_database import (
     verify_liveness_weights,
 )
 from attendance_manager import AttendanceManager
+from cloud_sync import create_cloud_sync_worker_from_config
 
 logger = get_logger("attendance_yolo")
 
@@ -556,8 +558,17 @@ def main() -> bool:
     liveness_state = {}    # person_id -> {history, is_live, verified_at, last_score}
 
     # ==============================
-    # 3. Attendance Manager Initialization
+    # 3. Attendance Manager & Optional Cloud Sync Outbox
     # ==============================
+    sync_worker = None
+    try:
+        sync_worker = create_cloud_sync_worker_from_config(config)
+    except (sqlite3.Error, OSError) as sync_err:
+        logger.error(
+            "Cloud sync disabled during startup (%s); continuing local attendance.",
+            type(sync_err).__name__,
+        )
+        sync_worker = None
     attendance_mgr = AttendanceManager(
         csv_path=config.CSV_PATH,
         session_id=config.SESSION_ID if config.SESSION_ID else None,
@@ -566,6 +577,7 @@ def main() -> bool:
         max_frame_gap_seconds=config.MAX_FRAME_GAP_SECONDS,
         recovery_window_seconds=config.RECOVERY_WINDOW_SECONDS,
         session_marker_path=config.SESSION_MARKER_PATH,
+        on_attendance_recorded=sync_worker.enqueue_event if sync_worker is not None else None,
     )
 
     # ==============================
@@ -591,6 +603,8 @@ def main() -> bool:
             weights_dir=config.LIVENESS_WEIGHTS_DIR,
         )
         worker.start()
+        if sync_worker is not None:
+            sync_worker.start()
 
         session_status = "RESUMING recovered session" if attendance_mgr.was_resumed else "Starting NEW session"
         logger.info(
@@ -845,6 +859,11 @@ def main() -> bool:
                 worker.wait_stopped(timeout=config.WORKER_SHUTDOWN_TIMEOUT)
             except Exception as cleanup_err:
                 logger.warning("Error waiting for recognition worker shutdown: %s", cleanup_err)
+        if sync_worker is not None:
+            try:
+                sync_worker.stop(timeout=config.CLOUD_SYNC_SHUTDOWN_TIMEOUT)
+            except Exception as cleanup_err:
+                logger.warning("Error stopping cloud sync worker during cleanup: %s", cleanup_err)
 
 
 if __name__ == "__main__":

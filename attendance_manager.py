@@ -12,11 +12,14 @@ import os
 import re
 import csv
 import json
+import logging
 import time
 import shutil
 import tempfile
 from datetime import datetime
-from typing import Dict, Tuple, Set, Optional
+from typing import Callable, Dict, Tuple, Set, Optional
+
+_sync_logger = logging.getLogger("attendance_manager")
 
 
 def normalize_student_name(name: str) -> str:
@@ -196,6 +199,7 @@ class AttendanceManager:
         session_marker_path: str = ".active_session.json",
         class_name: str = "General",
         current_time: Optional[float] = None,
+        on_attendance_recorded: Optional[Callable[[dict], None]] = None,
     ):
         """
         Initialize the AttendanceManager.
@@ -218,6 +222,7 @@ class AttendanceManager:
         self.recovery_window = float(recovery_window_seconds)
         self.session_marker_path = session_marker_path
         self.class_name = class_name
+        self.on_attendance_recorded = on_attendance_recorded
 
         init_time = current_time if current_time is not None else time.time()
 
@@ -407,6 +412,25 @@ class AttendanceManager:
             # Record in normalized memory set
             self.marked_records.add((norm_name, self.session_id))
             print(f"✅ Attendance recorded: {student_name} (Session: {self.session_id})")
+            if self.on_attendance_recorded is not None:
+                try:
+                    self.on_attendance_recorded(
+                        {
+                            "session_id": self.session_id,
+                            "student_id": None,
+                            "normalized_name": norm_name,
+                            "student_name": student_name,
+                            "date": date_str,
+                            "time": time_str,
+                            "duration_seconds": int(duration),
+                            "status": status,
+                        }
+                    )
+                except Exception as sync_exc:
+                    _sync_logger.warning(
+                        "Attendance sync enqueue callback failed (%s); local CSV record preserved.",
+                        type(sync_exc).__name__,
+                    )
             return True
         except Exception as e:
             print(f"❌ Error writing attendance to '{self.csv_path}': {e}")

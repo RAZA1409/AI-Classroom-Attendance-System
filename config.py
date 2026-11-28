@@ -74,6 +74,37 @@ class SystemConfig:
         self.LOG_MAX_BYTES: int = int(os.getenv("LOG_MAX_BYTES", str(5 * 1024 * 1024)))  # 5 MB
         self.LOG_BACKUP_COUNT: int = int(os.getenv("LOG_BACKUP_COUNT", "3"))
 
+        # --- Cloud Attendance Sync Outbox (V2.3 Stage 1) ---
+        self.CLOUD_SYNC_ENABLED: bool = os.getenv("CLOUD_SYNC_ENABLED", "false").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        self.CLOUD_API_URL: str = os.getenv("CLOUD_API_URL", "").strip()
+        self.CLOUD_DEVICE_TOKEN: str = os.getenv("CLOUD_DEVICE_TOKEN", "").strip()
+        self.CLOUD_SYNC_INTERVAL_SECONDS: float = max(
+            0.5, float(os.getenv("CLOUD_SYNC_INTERVAL_SECONDS", "5.0"))
+        )
+        self.CLOUD_SYNC_BATCH_SIZE: int = max(
+            1, min(100, int(os.getenv("CLOUD_SYNC_BATCH_SIZE", "25")))
+        )
+        self.CLOUD_SYNC_TIMEOUT_SECONDS: float = max(
+            0.5, float(os.getenv("CLOUD_SYNC_TIMEOUT_SECONDS", "15.0"))
+        )
+        self.CLOUD_SYNC_QUEUE_PATH: str = (
+            os.getenv("CLOUD_SYNC_QUEUE_PATH", "sync_queue.db").strip() or "sync_queue.db"
+        )
+        self.CLOUD_SYNC_MAX_PENDING: int = max(
+            1, int(os.getenv("CLOUD_SYNC_MAX_PENDING", "5000"))
+        )
+        self.CLOUD_SYNC_MAX_RETRIES: int = max(
+            1, min(1000, int(os.getenv("CLOUD_SYNC_MAX_RETRIES", "20")))
+        )
+        self.CLOUD_SYNC_SHUTDOWN_TIMEOUT: float = max(
+            0.1, float(os.getenv("CLOUD_SYNC_SHUTDOWN_TIMEOUT", "1.5"))
+        )
+
     def reload(self):
         """Re-read configuration from environment variables."""
         self.__init__()
